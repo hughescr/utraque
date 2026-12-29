@@ -7,12 +7,15 @@
 # keeps the job (and the socket) until it is booted out, so the usual order is
 # --unload, or bootout by hand first.
 #
+# If newsyslog is set up to rotate the log, it prints the sudo command that
+# removes that entry. It never runs sudo itself.
+#
 # Idempotent: running it twice reports that there was nothing left to do.
 #
 # Usage: deploy/uninstall.sh [options]
 #   --unload      run the launchctl bootout before removing the plist
 #   --keep-logs   leave ~/Library/Logs/utraque in place (the default)
-#   --purge-logs  delete ~/Library/Logs/utraque too
+#   --purge-logs  delete ~/Library/Logs/utraque too, rotated archives included
 #   --purge-cache delete utraque's own catalog cache too (the default
 #                 ~/Library/Caches/utraque only -- not a custom
 #                 UTRAQUE_CODEX_CACHE_FILE path)
@@ -25,6 +28,9 @@ LABEL="com.hughescr.utraque"
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 plist="$HOME/Library/LaunchAgents/$LABEL.plist"
 log_dir="$HOME/Library/Logs/utraque"
+# Only looked at, never removed, here. The regression test overrides the
+# directory so that it does not depend on what this machine has installed.
+newsyslog_conf="${UTRAQUE_NEWSYSLOG_DIR:-/etc/newsyslog.d}/$LABEL.conf"
 # utraque's OWN catalog cache (never the Codex CLI's models_cache.json).
 cache_dir="$HOME/Library/Caches/utraque"
 
@@ -33,6 +39,8 @@ purge_logs=0
 purge_cache=0
 
 say() { printf '%s\n' "$*"; }
+# shell_quote TEXT: TEXT as one single-quoted word, for the commands printed.
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 die() { printf 'uninstall.sh: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^#//;s/^ //;p;}' "${BASH_SOURCE[0]}"; }
 
@@ -117,6 +125,12 @@ if [ "$purge_cache" -eq 1 ]; then
 	fi
 elif [ -d "$cache_dir" ]; then
 	say "kept     $cache_dir (pass --purge-cache to delete it)"
+fi
+
+if [ -e "$newsyslog_conf" ]; then
+	say "kept     $newsyslog_conf (needs root). To stop rotating the log, run:"
+	say ""
+	say "    sudo rm $(shell_quote "$newsyslog_conf")"
 fi
 
 say ""

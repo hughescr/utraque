@@ -188,6 +188,61 @@ func TestEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestLogAndPIDFiles(t *testing.T) {
+	for value, want := range map[string]string{
+		"":                       "", // unset
+		"  ":                     "",
+		" /var/log/utraque.log ": "/var/log/utraque.log",
+		"~/Logs/utraque.log":     "/home/tester/Logs/utraque.log",
+	} {
+		for env, field := range map[string]struct {
+			name string
+			get  func(config.Config) string
+		}{
+			config.EnvLogFile: {"log.file", func(c config.Config) string { return c.Log.File }},
+			config.EnvPIDFile: {"log.pid_file", func(c config.Config) string { return c.Log.PIDFile }},
+		} {
+			c, err := config.LoadFrom(envFrom(map[string]string{"HOME": "/home/tester", env: value}))
+			if err != nil {
+				t.Fatalf("%s=%q: %v", env, value, err)
+			}
+			if got := field.get(c); got != want {
+				t.Errorf("%s=%q: got %q, want %q", env, value, got, want)
+			}
+			if got := c.String(); !strings.Contains(got, " "+field.name+"="+want+" ") {
+				t.Errorf("%s=%q: String() = %s", env, value, got)
+			}
+		}
+	}
+}
+
+func TestLogAndPIDFilesMustDiffer(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		log, pid string
+		ok       bool
+	}{
+		{"/var/log/u", "/var/log/u", false},
+		{"/var/log/u", "/var/log/x/../u", false},
+		{"~/u", "/home/tester/u", false},
+		{"u", filepath.Join(wd, "u"), false},
+		{"/var/log/u.log", "/var/log/u.pid", true},
+	} {
+		_, err := config.LoadFrom(envFrom(map[string]string{
+			"HOME": "/home/tester", config.EnvLogFile: tc.log, config.EnvPIDFile: tc.pid,
+		}))
+		if (err == nil) != tc.ok {
+			t.Errorf("%q and %q: err = %v", tc.log, tc.pid, err)
+		}
+		if err != nil && (!strings.Contains(err.Error(), config.EnvLogFile) || !strings.Contains(err.Error(), config.EnvPIDFile)) {
+			t.Errorf("error does not name both variables: %v", err)
+		}
+	}
+}
+
 // TestProviderReportEnvAliases covers the one-release compatibility window
 // for the renamed provider-report variables: the old UTRAQUE_PROVIDER_* names
 // still apply when the new ones are unset, the new name wins when both are

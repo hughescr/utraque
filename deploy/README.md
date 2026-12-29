@@ -44,7 +44,8 @@ deploy/install.sh --codex-executable codex
 
 `install.sh` writes the plist and prints the `launchctl` command to run. It does
 not load anything on its own — loading an agent changes what runs on your
-machine, so that stays an explicit step:
+machine, so that stays an explicit step (as does the printed `sudo` command for
+[log rotation](#log-files-and-rotation)):
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hughescr.utraque.plist
@@ -240,7 +241,7 @@ installer's printed base-URL hint says so when `--node` is a DNS name.
 ```sh
 launchctl print gui/$(id -u)/com.hughescr.utraque   # launchd's view of the job
 curl -fsS http://localhost:8317/healthz | jq        # this request is what starts it
-tail -f ~/Library/Logs/utraque/utraque.log
+tail -F ~/Library/Logs/utraque/utraque.log          # -F keeps following after a rotation
 ```
 
 The first `curl` is the interesting one: before it, `launchctl print` shows a job
@@ -257,6 +258,57 @@ curl -fsS -H "X-Utraque-Token: $(< ~/.utraque-token)" http://localhost:8317/heal
 
 To watch the whole cycle, install with `--idle 30s`, make one request, wait, and
 watch the process disappear from `launchctl print` while `curl` keeps working.
+
+## Log files and rotation
+
+| File in `~/Library/Logs/utraque/` | What it holds |
+|---|---|
+| `utraque.log` | The log. The plist names it in `UTRAQUE_LOG_FILE` |
+| `utraque.log.0.gz` to `utraque.log.4.gz` | Rotated archives, newest first |
+| `utraque.pid` | The process id while utraque runs, empty otherwise. The plist names it in `UTRAQUE_PID_FILE` |
+| `utraque.stderr.log` | Panics, errors from before the logger exists (a bad setting, say), and any record that could not be written to `utraque.log` |
+
+newsyslog is macOS's built-in log rotator: launchd runs it as root every hour,
+and it follows the rules in `/etc/newsyslog.d/*.conf`. Adding a rule needs root,
+so `install.sh` does not do it. It prints a command that writes one line to
+`/etc/newsyslog.d/com.hughescr.utraque.conf`; until you run that command the log
+is not rotated and keeps growing. For a user `you` the line is:
+
+```
+/Users/you/Library/Logs/utraque/utraque.log you:staff 600 5 51200 * BZ /Users/you/Library/Logs/utraque/utraque.pid 29
+```
+
+It keeps 5 archives, rotates when an hourly run finds the log at 50 MB or more,
+compresses with gzip (`Z`), and adds no marker line of its own to the JSON log
+(`B`). After renaming the log, newsyslog sends signal 29 (`SIGINFO`) to the
+process in the pid file, and utraque opens the new file; requests in flight are
+not disturbed. It is `SIGINFO` and not the usual `SIGHUP` because a crash can
+leave a pid in the file that another process later gets: `SIGINFO` is ignored by
+default, while `SIGHUP` would kill that process.
+
+When utraque is not running the pid file is empty, so nothing is signalled, and
+the next start opens the new file anyway. Do not delete the pid file: newsyslog
+leaves the archive uncompressed when it is missing. If utraque cannot open the
+new file, it warns and logs to `utraque.stderr.log` until the next rotation
+signals it again. launchd holds
+`utraque.stderr.log` open and does not reopen it, so do not add a rule for that
+one.
+
+Read the archives without unpacking them:
+
+```sh
+gzcat ~/Library/Logs/utraque/utraque.log.0.gz | jq .
+zgrep '"level":"ERROR"' ~/Library/Logs/utraque/utraque.log.*.gz
+```
+
+An agent installed before rotation existed writes its log through launchd, which
+would keep writing to the renamed file. To move it over: build the new binary,
+re-run `install.sh` with the options you used before, load the new plist (`launchctl bootout`, then
+`bootstrap`, or pass `--load`), and only then run the printed `sudo` command. An
+existing large `utraque.log` is compressed at the next hourly run.
+
+`uninstall.sh --purge-logs` deletes the whole directory, archives included. If
+the newsyslog file exists, `uninstall.sh` prints the `sudo rm` command for it.
 
 ## Point Claude Code at it
 
@@ -320,7 +372,7 @@ default would stall the first request after an idle exit behind the throttle.
 | `Bootstrap failed: 5: Input/output error` | A copy is already loaded — `launchctl bootout` first |
 | Port answers, nothing ever starts | `Sockets` key name and `UTRAQUE_LAUNCHD_SOCKET` disagree |
 | `launchd: this process holds no socket by that name` in the log | Same disagreement, seen from utraque's side; it fell back to its own bind |
-| Job respawns constantly | utraque is exiting at startup — read the log; `launchctl print` shows the last exit status |
+| Job respawns constantly | utraque is exiting at startup — read `utraque.stderr.log`, then `utraque.log`; `launchctl print` shows the last exit status |
 | Log says `refusing socket activation; delaying exit for one minute` with `listener refused: configure UTRAQUE_LOCAL_TOKEN or bind only to loopback` | The `Sockets` entry binds a non-loopback address and no token is set (`install.sh` normally refuses this; a hand-edited plist can bypass it). Set `UTRAQUE_LOCAL_TOKEN`, or bind loopback |
 | `403 permission_error` with `requests with Origin…` or `unrecognised Host…` | The browser guard. A browser sent the request, or the client used a `Host` other than `localhost`, a `127.0.0.0/8` address or `::1`; use `http://127.0.0.1:PORT` or `http://localhost:PORT` as the base URL |
 | Requests fail after a code change | launchd runs the path recorded in the plist; rebuild in place or re-run `install.sh` |

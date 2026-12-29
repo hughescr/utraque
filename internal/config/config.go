@@ -132,6 +132,8 @@ const (
 	EnvLaunchdSocketName      = EnvPrefix + "LAUNCHD_SOCKET"
 	EnvLogLevel               = EnvPrefix + "LOG_LEVEL"
 	EnvLogFormat              = EnvPrefix + "LOG_FORMAT"
+	EnvLogFile                = EnvPrefix + "LOG_FILE"
+	EnvPIDFile                = EnvPrefix + "PID_FILE"
 	// EnvTraceDir turns on per-request trace dumps and names the directory
 	// they are written to. It is deliberately its OWN variable rather than a
 	// log level: raising the log level should never start writing prompt text
@@ -303,6 +305,15 @@ type Routing struct {
 type Log struct {
 	Level  string // UTRAQUE_LOG_LEVEL:  debug|info|warn|error
 	Format string // UTRAQUE_LOG_FORMAT: json|text
+	// File is the path log records are appended to; empty (the default) means
+	// stderr. UTRAQUE_LOG_FILE, with "~/" expansion. It is not opened here: an
+	// unusable path falls back to stderr instead of stopping the start. The
+	// file is reopened on SIGINFO (macOS) or SIGHUP (elsewhere).
+	File string
+	// PIDFile is where the pid is recorded so that a log rotator knows whom to
+	// send that signal; empty (the default) means nowhere. UTRAQUE_PID_FILE,
+	// with "~/" expansion. It has no effect without File.
+	PIDFile string
 	// TraceDir names the directory per-request trace dumps are written to;
 	// empty (the default) means tracing is off. UTRAQUE_TRACE_DIR. A trace
 	// holds the conversation in the clear, which is why this is its own
@@ -484,6 +495,12 @@ func LoadFrom(getenv func(string) string) (Config, error) {
 
 	c.Codex.AuthFile = resolveCodexAuthFile(getenv)
 	c.Codex.CacheFile = resolveCodexCacheFile(getenv)
+	if v, ok := lookup(getenv, EnvLogFile); ok {
+		c.Log.File = expandHome(strings.TrimSpace(v), getenv)
+	}
+	if v, ok := lookup(getenv, EnvPIDFile); ok {
+		c.Log.PIDFile = expandHome(strings.TrimSpace(v), getenv)
+	}
 	if v, ok := lookup(getenv, EnvDeepSeekAPIKeyFile); ok {
 		c.DeepSeek.APIKeyFile = expandHome(strings.TrimSpace(v), getenv)
 		key, err := os.ReadFile(c.DeepSeek.APIKeyFile)
@@ -792,7 +809,22 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("config: %s %q: want json|text", EnvLogFormat, c.Log.Format)
 	}
+	// Writing the pid would wipe the log.
+	if c.Log.File != "" && c.Log.PIDFile != "" && samePath(c.Log.File, c.Log.PIDFile) {
+		return fmt.Errorf("config: %s and %s must name different files", EnvLogFile, EnvPIDFile)
+	}
 	return nil
+}
+
+// samePath compares two paths by spelling: relative parts are resolved, links
+// are not.
+func samePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
 }
 
 // validateEndpoint checks one configured upstream URL. Every endpoint it is
@@ -882,6 +914,8 @@ func (c Config) String() string {
 	fmt.Fprintf(&b, " launchd.socket=%s", c.Launchd.SocketName)
 	fmt.Fprintf(&b, " log.level=%s", c.Log.Level)
 	fmt.Fprintf(&b, " log.format=%s", c.Log.Format)
+	fmt.Fprintf(&b, " log.file=%s", c.Log.File)
+	fmt.Fprintf(&b, " log.pid_file=%s", c.Log.PIDFile)
 	fmt.Fprintf(&b, " reporting.ccusage_version=%s", c.ProviderReport.CCUsageVersion)
 	fmt.Fprintf(&b, " provider_report.cache_ttl=%s", c.ProviderReport.CacheTTL)
 	fmt.Fprintf(&b, " provider_report.timeout=%s", c.ProviderReport.Timeout)
@@ -916,6 +950,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("launchd.socket", c.Launchd.SocketName),
 		slog.String("log.level", c.Log.Level),
 		slog.String("log.format", c.Log.Format),
+		slog.String("log.file", c.Log.File),
+		slog.String("log.pid_file", c.Log.PIDFile),
 		slog.String("reporting.ccusage_version", c.ProviderReport.CCUsageVersion),
 		slog.Duration("provider_report.cache_ttl", c.ProviderReport.CacheTTL),
 		slog.Duration("provider_report.timeout", c.ProviderReport.Timeout),

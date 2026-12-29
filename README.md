@@ -601,7 +601,8 @@ own bearer credential.
 
 `deploy/install.sh` writes `~/Library/LaunchAgents/com.hughescr.utraque.plist`,
 creates `~/Library/LaunchAgents` and `~/Library/Logs/utraque` if they are
-missing, and prints the commands; it never runs `launchctl` unless you pass
+missing, and prints the commands, including the `sudo` one that sets up log
+rotation; it never runs `sudo`, and never runs `launchctl` unless you pass
 `--load`.
 Remove it again with `deploy/uninstall.sh --unload`. See
 [`deploy/README.md`](deploy/README.md) for the options, how to verify it, and
@@ -641,6 +642,8 @@ variable pointed at `http://127.0.0.1:<port>`.
 | `UTRAQUE_UPSTREAM_IDLE_TIMEOUT` | `120s` | Bounds the wait for an upstream's first byte **and** silence within a stream, so a stalled SSE response cannot pin a request forever. There is deliberately no overall request timeout: a legitimate stream can run for many minutes. |
 | `UTRAQUE_LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error`. |
 | `UTRAQUE_LOG_FORMAT` | `json` | `json` \| `text`. |
+| `UTRAQUE_LOG_FILE` | *(stderr)* | File to append the log to instead of stderr. A leading `~/` is expanded; the file and its directory are created if absent, and the file's mode is set to `600` even if it already exists. It stays open, and is opened again by name on `SIGINFO` (macOS) or `SIGHUP` (elsewhere), which a log rotator sends after renaming it. A record that cannot be written there goes to stderr. A path that cannot be opened, or is not a regular file, is a warning and not a startup failure: the log goes to stderr until a later signal finds the path usable. `deploy/install.sh` sets it for launchd. |
+| `UTRAQUE_PID_FILE` | *(none)* | File that holds the process id while `utraque` serves, so a log rotator knows where to send that signal. A leading `~/` is expanded, and the mode is set to `600`. It is written once the listener is held, so a second instance that cannot bind leaves it alone, and it is emptied, not deleted, on exit. Naming the same file as `UTRAQUE_LOG_FILE` fails startup. Needs `UTRAQUE_LOG_FILE`: without it there is nothing to reopen, so no pid file is written and a warning says so. `deploy/install.sh` sets it for launchd. |
 
 ### Anthropic leg
 
@@ -809,9 +812,15 @@ key and from `/healthz`'s live kind.
 
 ## Logging and traces
 
-One structured line per request (`msg` = `request`), on stderr (launchd
-captures it), carrying `request_id`, `method`, `path`, `status`, `req_bytes`,
-`resp_bytes`, `ttfb_ms`, `total_ms`, `route` (`anthropic`, `codex`,
+The log goes to stderr, or to the file `UTRAQUE_LOG_FILE` names. Under launchd
+that file is `~/Library/Logs/utraque/utraque.log`, and panics and errors from
+before the logger exists go to `utraque.stderr.log` beside it. utraque does not
+rotate its own log: macOS's newsyslog does, once you run the `sudo` command
+`deploy/install.sh` prints, and then signals utraque to reopen the file. See
+[Log files and rotation](deploy/README.md#log-files-and-rotation).
+
+One structured line per request (`msg` = `request`), carrying `request_id`,
+`method`, `path`, `status`, `req_bytes`, `resp_bytes`, `ttfb_ms`, `total_ms`, `route` (`anthropic`, `codex`,
 `deepseek`, or `discovery`), `client_model`, `upstream_model`,
 `effort_requested`, `effort_source`, `effort_applied`, `stream`, `upstream_status`,
 `output_tokens`, `input_tokens`, `cache_read_input_tokens`,

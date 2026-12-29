@@ -88,6 +88,16 @@
 		<string>@LOG_LEVEL@</string>
 		<key>UTRAQUE_LOG_FORMAT</key>
 		<string>@LOG_FORMAT@</string>
+
+		<!--
+		  macOS's newsyslog rotates the log, then sends SIGINFO to the pid in
+		  UTRAQUE_PID_FILE, and utraque opens the log again. install.sh prints
+		  the command that sets newsyslog up.
+		-->
+		<key>UTRAQUE_LOG_FILE</key>
+		<string>@LOG_FILE@</string>
+		<key>UTRAQUE_PID_FILE</key>
+		<string>@PID_FILE@</string>
 @EXTRA_ENVIRONMENT@	</dict>
 
 	<!--
@@ -108,6 +118,11 @@
 	<key>ProcessType</key>
 	<string>Interactive</string>
 
+	<!--
+	  Only panics, errors from before the logger exists, and records that
+	  UTRAQUE_LOG_FILE would not take land here. launchd holds this file open
+	  while utraque runs, so it must not be the file newsyslog rotates.
+	-->
 	<key>StandardOutPath</key>
 	<string>@STDOUT@</string>
 	<key>StandardErrorPath</key>

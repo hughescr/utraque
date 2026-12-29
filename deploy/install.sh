@@ -8,6 +8,9 @@
 # run launchctl unless you pass --load: loading an agent changes what is running
 # on your machine, and that stays your decision.
 #
+# It also prints the sudo command that has macOS's newsyslog rotate the log, or
+# says that this is already set up. It never runs sudo itself.
+#
 # Idempotent: re-running with the same options reports "unchanged" and rewrites
 # nothing.
 #
@@ -58,8 +61,13 @@ template="$here/$LABEL.plist.template"
 agents_dir="$HOME/Library/LaunchAgents"
 plist="$agents_dir/$LABEL.plist"
 log_dir="$HOME/Library/Logs/utraque"
-stdout_path="$log_dir/utraque.log"
-stderr_path="$log_dir/utraque.log"
+log_file="$log_dir/utraque.log"
+pid_file="$log_dir/utraque.pid"
+# launchd keeps stdout and stderr open, so they get a file that is not rotated.
+stderr_path="$log_dir/utraque.stderr.log"
+# Only read, never written, by this script. The regression test overrides the
+# directory so that it does not depend on what this machine has installed.
+newsyslog_conf="${UTRAQUE_NEWSYSLOG_DIR:-/etc/newsyslog.d}/$LABEL.conf"
 
 binary=""
 port="8317"
@@ -80,6 +88,8 @@ force=0
 
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
+# shell_quote TEXT: TEXT as one single-quoted word, for the commands printed.
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^#//;s/^ //;p;}' "${BASH_SOURCE[0]}"; }
 
@@ -249,7 +259,7 @@ case "$node" in
 esac
 
 # A Go duration, which is what config.LoadFrom parses. '0' means never exit.
-if ! printf '%s' "$idle" | grep -Eq '^(0|([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+)$'; then
+if ! grep -Eq '^(0|([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+)$' <<<"$idle"; then
 	die "--idle must be a Go duration such as 90s, 1h or 1h30m (or 0 to never self-exit), got '$idle'"
 fi
 
@@ -327,7 +337,9 @@ substitute LISTEN            "$(xml_escape "$listen")"
 substitute IDLE_TIMEOUT      "$(xml_escape "$idle")"
 substitute LOG_LEVEL         "$(xml_escape "$log_level")"
 substitute LOG_FORMAT        "$(xml_escape "$log_format")"
-substitute STDOUT            "$(xml_escape "$stdout_path")"
+substitute LOG_FILE          "$(xml_escape "$log_file")"
+substitute PID_FILE          "$(xml_escape "$pid_file")"
+substitute STDOUT            "$(xml_escape "$stderr_path")"
 substitute STDERR            "$(xml_escape "$stderr_path")"
 substitute EXTRA_ENVIRONMENT "$extra_env"
 
@@ -336,7 +348,8 @@ say "  label      $LABEL"
 say "  binary     $binary"
 say "  socket     $SOCKET_NAME -> $listen (launchd binds it; utraque adopts it)"
 say "  idle exit  $idle"
-say "  logs       $stdout_path"
+say "  log        $log_file"
+say "  stderr     $stderr_path (panics and startup errors only)"
 if [ -n "$local_token" ]; then
 	say "  local auth UTRAQUE_LOCAL_TOKEN is set (the plist is written mode 600)"
 else
@@ -368,6 +381,14 @@ mkdir -p "$agents_dir"
 say "ensured  $agents_dir"
 mkdir -p "$log_dir"
 say "ensured  $log_dir"
+# newsyslog compresses the archive when this file is empty, but not when it is
+# missing, so a rotation before utraque first starts needs it to exist.
+if [ -e "$pid_file" ]; then
+	say "kept     $pid_file"
+else
+	(umask 077; : > "$pid_file")
+	say "created  $pid_file (empty until utraque runs)"
+fi
 
 if [ -f "$plist" ] && [ "$force" -eq 0 ] && cmp -s "$tmp" "$plist"; then
 	# Re-assert the mode even when the contents are identical: the file may hold
@@ -447,11 +468,45 @@ else
 	say "    launchctl bootstrap $domain $plist"
 fi
 say ""
+
+# newsyslog splits its fields on whitespace, starts a comment at '#' and treats
+# '\' as an escape.
+# Names it could not parse as owner:group are given as numbers instead.
+owner="$(id -un):$(id -gn)"
+case "$owner" in
+	*[!A-Za-z0-9._:-]*) owner="$(id -u):$(id -g)" ;;
+esac
+# Five archives, rotated above 51200 KB, at any hour (*). B: no marker line,
+# which would not be JSON. Z: gzip. Then the pid file, and the signal to send to
+# the process it names: 29 is SIGINFO, which utraque reopens its log on and any
+# other process that has inherited a stale pid ignores by default.
+newsyslog_entry="$log_file $owner 600 5 51200 * BZ $pid_file 29"
+case "$log_file$pid_file" in
+	*[[:space:]]*|*'#'*|*\\*)
+		say "Log rotation cannot be configured: newsyslog.conf cannot hold a path under"
+		say "$log_dir (whitespace, '#' or a backslash), so the log will keep growing." ;;
+	*)
+		if [ -f "$newsyslog_conf" ] && printf '%s\n' "$newsyslog_entry" | cmp -s - "$newsyslog_conf"; then
+			say "Log rotation is already set up in $newsyslog_conf; nothing to do."
+		else
+			if [ -e "$newsyslog_conf" ]; then
+				say "Log rotation: $newsyslog_conf exists but differs from this install."
+			else
+				say "Log rotation is not set up yet."
+			fi
+			say "First load this plist (above), so that the agent runs this binary with it: an"
+			say "older one does not reopen its log. Only then run this, which has macOS's"
+			say "newsyslog rotate the log above 50 MB, keeping 5 compressed archives:"
+			say ""
+			say "    printf '%s\\n' $(shell_quote "$newsyslog_entry") | sudo tee $(shell_quote "$newsyslog_conf") >/dev/null"
+		fi ;;
+esac
+say ""
 say "Then, to confirm it works:"
 say ""
 say "    launchctl print $domain/$LABEL      # launchd's view of the job"
 say "    curl -s http://$listen/healthz      # first request; this is what starts utraque"
-say "    tail -f $stdout_path"
+say "    tail -F $(shell_quote "$log_file")"
 say ""
 say "Point Claude Code at it with:  ANTHROPIC_BASE_URL=http://$listen"
 # A DNS name (not an IP literal, which is judged by the bind address alone) may

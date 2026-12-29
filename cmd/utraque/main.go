@@ -157,10 +157,12 @@ func runWithListen(ctx context.Context, getenv func(string) string, stderr io.Wr
 		return err
 	}
 
-	log, err := obs.NewLogger(stderr, cfg.SlogLevel(), cfg.Log.Format)
+	logging, err := setupLog(cfg, stderr)
 	if err != nil {
 		return err
 	}
+	defer logging.stop()
+	log := logging.log
 	slog.SetDefault(log)
 	warnDeprecatedEnv(log, getenv)
 
@@ -197,6 +199,9 @@ func runWithListen(ctx context.Context, getenv func(string) string, stderr io.Wr
 		}
 		return err
 	}
+
+	// The listeners are held and allowed, so this is the serving instance.
+	logging.publishPID()
 
 	// Only a daemon admitted to serve needs a version probe. The returned
 	// probe (nil for an explicit override) keeps the catalog version current.
