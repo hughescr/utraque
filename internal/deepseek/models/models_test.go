@@ -29,12 +29,12 @@ func TestCanonical(t *testing.T) {
 
 func TestLookupCapabilities(t *testing.T) {
 	flash, ok := models.Lookup("deepseek-v4-flash-vision-exp")
-	if !ok || flash.ID != "deepseek-flash" || !flash.SupportsImages {
-		t.Errorf("Lookup(vision alias) = %+v, %v; want deepseek-flash with image support", flash, ok)
+	if !ok || flash.ID != "deepseek-flash" || !flash.SupportsImages || !flash.SupportsDeferredTools {
+		t.Errorf("Lookup(vision alias) = %+v, %v; want deepseek-flash with images and deferred tools", flash, ok)
 	}
 	pro, ok := models.Lookup("deepseek-v4-pro")
-	if !ok || pro.SupportsImages {
-		t.Errorf("Lookup(deepseek-v4-pro) = %+v, %v; want a model without image support", pro, ok)
+	if !ok || pro.SupportsImages || pro.SupportsDeferredTools {
+		t.Errorf("Lookup(deepseek-v4-pro) = %+v, %v; want a model without images or deferred tools", pro, ok)
 	}
 	if _, ok := models.Lookup("nope"); ok {
 		t.Error("Lookup(nope) reported a match")

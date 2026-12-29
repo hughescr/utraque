@@ -104,16 +104,22 @@ func rewriteRequest(raw []byte, canonical string, requested effort.Level) ([]byt
 	if err := rejectUnsupportedFields(obj); err != nil {
 		return nil, report, err
 	}
-	// Before rewriteContent, so a tool defined inline is declared by the time a
-	// tool_reference to it is checked.
-	hoisted, removed, err := hoistToolChanges(obj)
-	if err != nil {
+	loadable := loadableTools(obj, canonical)
+	if !toolChangesLoadNatively(obj["messages"], loadable) {
+		// Before rewriteContent, so a tool defined inline is declared by the time a
+		// tool_reference to it is checked.
+		hoisted, removed, err := hoistToolChanges(obj)
+		if err != nil {
+			return nil, report, err
+		}
+		report.InlineToolsHoisted, report.ToolsRemoved = hoisted, removed
+		// The tools array may have changed, and with it what is still deferred.
+		loadable = loadableTools(obj, canonical)
+	}
+	if err := rewriteContent(obj, canonical, report.ToolsRemoved, loadable, &report.Patterns); err != nil {
 		return nil, report, err
 	}
-	report.InlineToolsHoisted, report.ToolsRemoved = hoisted, removed
-	if err := rewriteContent(obj, canonical, removed, &report.Patterns); err != nil {
-		return nil, report, err
-	}
+	var err error
 	if report.Effort, err = rewriteEffort(obj, requested); err != nil {
 		return nil, report, err
 	}
@@ -165,12 +171,13 @@ func rejectUnsupportedFields(obj map[string]json.RawMessage) error {
 }
 
 // rewriteContent mutates obj in place: it rewrites the system prompt and each
-// message's content (rewriteContentValue) and the tool schemas (rewriteTools),
+// message's content (contentRewriter) and the tool schemas (rewriteTools),
 // recording the schema changes in report. removed names the tools a
 // tool_removal block took out of the tools array: history may still hold a
 // tool_reference to one (it was discovered before it was removed), which is kept
-// as text like any other, so removal does not turn old history into a 400.
-func rewriteContent(obj map[string]json.RawMessage, canonical string, removed []string, report *toolschema.Report) error {
+// as text, so removal does not turn old history into a 400. loadable names the
+// tools whose references DeepSeek resolves itself (see loadableTools).
+func rewriteContent(obj map[string]json.RawMessage, canonical string, removed []string, loadable map[string]struct{}, report *toolschema.Report) error {
 	toolSchemas := declaredToolSchemas(obj["tools"])
 	if len(removed) > 0 && toolSchemas == nil {
 		toolSchemas = make(map[string]struct{}, len(removed))
@@ -178,9 +185,14 @@ func rewriteContent(obj map[string]json.RawMessage, canonical string, removed []
 	for _, name := range removed {
 		toolSchemas[name] = struct{}{}
 	}
-	referencedTools := make(map[string]struct{})
+	rw := contentRewriter{
+		canonical:   canonical,
+		toolSchemas: toolSchemas,
+		loadable:    loadable,
+		textOnly:    make(map[string]struct{}),
+	}
 	if raw := obj["system"]; len(raw) > 0 {
-		rewritten, changed, err := rewriteContentValue(raw, canonical, "system", toolSchemas, referencedTools, false)
+		rewritten, changed, err := rw.rewrite(raw, "system", "", false)
 		if err != nil {
 			return err
 		}
@@ -195,7 +207,9 @@ func rewriteContent(obj map[string]json.RawMessage, canonical string, removed []
 		}
 		changed := false
 		for i, message := range messages {
-			rewritten, contentChanged, err := rewriteContentValue(message["content"], canonical, fmt.Sprintf("messages[%d].content", i), toolSchemas, referencedTools, false)
+			var role string
+			_ = json.Unmarshal(message["role"], &role) // a missing role stays ""
+			rewritten, contentChanged, err := rw.rewrite(message["content"], fmt.Sprintf("messages[%d].content", i), role, false)
 			if err != nil {
 				return err
 			}
@@ -213,7 +227,7 @@ func rewriteContent(obj map[string]json.RawMessage, canonical string, removed []
 		}
 	}
 	if present(obj["tools"]) {
-		rewritten, changed, err := rewriteTools(obj["tools"], referencedTools, report)
+		rewritten, changed, err := rewriteTools(obj["tools"], rw.textOnly, report)
 		if err != nil {
 			return err
 		}
@@ -242,24 +256,36 @@ func declaredToolSchemas(raw json.RawMessage) map[string]struct{} {
 	return declared
 }
 
-// rewriteTools makes every tool declaration acceptable to DeepSeek: a tool
-// the conversation discovered through tool_reference loses its defer_loading
-// flag, and each input_schema has its "pattern" keywords translated to the
-// DeepSeek regex dialect (see internal/toolschema). DeepSeek validates every
-// pattern before the model runs, so one rejected pattern would fail the whole
-// request. When nothing needs to change the input bytes are returned as-is.
-func rewriteTools(raw json.RawMessage, referenced map[string]struct{}, report *toolschema.Report) (json.RawMessage, bool, error) {
+// rewriteTools makes every tool declaration acceptable to DeepSeek. A tool in
+// textOnly, whose tool_reference became text and so will not load it, loses its
+// defer_loading flag; so does every tool when the array may not hold deferred
+// ones (deferralAllowed). The type "custom" is dropped, because DeepSeek answers
+// 422 to a client tool that has a type. Each input_schema has its "pattern"
+// keywords translated to the DeepSeek regex dialect (see internal/toolschema):
+// DeepSeek validates every pattern before the model runs, so one rejected
+// pattern would fail the whole request. When nothing needs to change the input
+// bytes are returned as-is.
+func rewriteTools(raw json.RawMessage, textOnly map[string]struct{}, report *toolschema.Report) (json.RawMessage, bool, error) {
 	var tools []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &tools); err != nil {
 		return nil, false, apierr.InvalidRequest("deepseek tools must be an array")
 	}
 	changed := false
+	mayDefer := deferralAllowed(tools)
 	for _, tool := range tools {
+		if isCustomTool(tool) {
+			delete(tool, "type")
+			changed = true
+		}
+		if !mayDefer && isDeferred(tool) {
+			delete(tool, "defer_loading")
+			changed = true
+		}
 		var name string
 		if json.Unmarshal(tool["name"], &name) != nil {
 			continue
 		}
-		if _, ok := referenced[name]; ok {
+		if _, ok := textOnly[name]; ok {
 			if _, ok := tool["defer_loading"]; ok {
 				delete(tool, "defer_loading")
 				changed = true
@@ -283,7 +309,18 @@ func rewriteTools(raw json.RawMessage, referenced map[string]struct{}, report *t
 	return encoded, true, nil
 }
 
-func rewriteContentValue(raw json.RawMessage, canonical, field string, toolSchemas, referencedTools map[string]struct{}, inToolResult bool) (json.RawMessage, bool, error) {
+// contentRewriter rewrites the content values of one request.
+type contentRewriter struct {
+	canonical   string
+	toolSchemas map[string]struct{} // tools a tool_reference may name
+	loadable    map[string]struct{} // tools whose references go upstream natively
+	textOnly    map[string]struct{} // collects tools whose references became text
+}
+
+// rewrite rewrites one string-or-array content value. role is the message's
+// role, "" for the top-level system prompt; inToolResult marks the content of a
+// tool_result.
+func (rw *contentRewriter) rewrite(raw json.RawMessage, field, role string, inToolResult bool) (json.RawMessage, bool, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) || raw[0] == '"' {
 		return raw, false, nil
@@ -293,6 +330,7 @@ func rewriteContentValue(raw json.RawMessage, canonical, field string, toolSchem
 		return nil, false, apierr.InvalidRequest("deepseek %s must be a string or content-block array", field)
 	}
 	changed := false
+	out := make([]map[string]json.RawMessage, 0, len(blocks))
 	for i, block := range blocks {
 		var kind string
 		if err := json.Unmarshal(block["type"], &kind); err != nil || kind == "" {
@@ -304,7 +342,7 @@ func rewriteContentValue(raw json.RawMessage, canonical, field string, toolSchem
 				return nil, false, apierr.InvalidRequest("deepseek ignores text-block citations")
 			}
 		case "image":
-			if m, ok := models.Lookup(canonical); ok && !m.SupportsImages {
+			if m, ok := models.Lookup(rw.canonical); ok && !m.SupportsImages {
 				return nil, false, apierr.InvalidRequest("%s does not support image content", m.ID)
 			}
 		case "tool_result":
@@ -326,7 +364,7 @@ func rewriteContentValue(raw json.RawMessage, canonical, field string, toolSchem
 				changed = true
 			}
 			if nested := block["content"]; len(nested) > 0 {
-				rewritten, nestedChanged, err := rewriteContentValue(nested, canonical, fmt.Sprintf("%s[%d].content", field, i), toolSchemas, referencedTools, true)
+				rewritten, nestedChanged, err := rw.rewrite(nested, fmt.Sprintf("%s[%d].content", field, i), role, true)
 				if err != nil {
 					return nil, false, err
 				}
@@ -335,11 +373,10 @@ func rewriteContentValue(raw json.RawMessage, canonical, field string, toolSchem
 					changed = true
 				}
 			}
-		case "tool_reference":
-			// Anthropic uses this block to load a client-supplied deferred schema into
-			// the model context. DeepSeek documents ordinary tool schemas but neither
-			// this block nor deferral, so retain the result as text and make the
-			// independently supplied schema non-deferred.
+		case typeToolReference:
+			// This block loads a deferred schema into the model context. DeepSeek
+			// resolves it for a loadable tool. For any other tool, retain the result as
+			// text and make the independently supplied schema non-deferred.
 			if !inToolResult {
 				return nil, false, apierr.InvalidRequest("deepseek compatibility for %q content blocks is unknown", kind)
 			}
@@ -347,29 +384,67 @@ func rewriteContentValue(raw json.RawMessage, canonical, field string, toolSchem
 			if err := json.Unmarshal(block["tool_name"], &toolName); err != nil || strings.TrimSpace(toolName) == "" {
 				return nil, false, apierr.InvalidRequest("deepseek %s[%d] has no valid tool_name", field, i)
 			}
-			if _, ok := toolSchemas[toolName]; !ok {
+			if _, ok := rw.toolSchemas[toolName]; !ok {
 				return nil, false, apierr.InvalidRequest("deepseek cannot preserve discovered tool %q without its top-level input_schema", toolName)
 			}
-			referencedTools[toolName] = struct{}{}
-			marker, _ := json.Marshal(fmt.Sprintf("[tool available: %q]", toolName))
-			blockType, _ := json.Marshal("text")
-			blocks[i] = map[string]json.RawMessage{"type": blockType, "text": marker}
+			if _, ok := rw.loadable[toolName]; ok {
+				changed = dropCacheControl(block) || changed
+				break
+			}
+			rw.textOnly[toolName] = struct{}{}
+			block = textBlock(fmt.Sprintf("[tool available: %q]", toolName))
 			changed = true
-		case "document", "search_result", "redacted_thinking", "code_execution_tool_result",
+		case aschema.BlockToolAddition:
+			// hoistToolChanges strips these from messages unless DeepSeek is to apply
+			// them all, so one that is left in a system message is known to be valid.
+			if inToolResult || role != aschema.RoleSystem {
+				return nil, false, apierr.InvalidRequest("deepseek compatibility for %q content blocks is unknown", kind)
+			}
+			changed = dropCacheControl(block) || changed
+		case aschema.BlockDocument:
+			if role != aschema.RoleUser {
+				return nil, false, apierr.InvalidRequest("deepseek supports %q content blocks only in user messages", kind)
+			}
+			preamble, text, documentChanged, err := rewriteDocument(block, fmt.Sprintf("%s[%d]", field, i))
+			if err != nil {
+				return nil, false, err
+			}
+			changed = changed || documentChanged
+			switch {
+			case inToolResult:
+				// DeepSeek does not say that a tool_result may hold a document.
+				if preamble != "" {
+					text = preamble + "\n\n" + text
+				}
+				block = textBlock(text)
+				changed = true
+			case preamble != "":
+				out = append(out, textBlock(preamble))
+			}
+		case "search_result", "redacted_thinking", "code_execution_tool_result",
 			"mcp_tool_use", "mcp_tool_result", "container_upload":
 			return nil, false, apierr.InvalidRequest("deepseek does not support %q content blocks", kind)
 		default:
 			return nil, false, apierr.InvalidRequest("deepseek compatibility for %q content blocks is unknown", kind)
 		}
+		out = append(out, block)
 	}
 	if !changed {
 		return raw, false, nil
 	}
-	encoded, err := json.Marshal(blocks)
+	encoded, err := json.Marshal(out)
 	if err != nil {
 		return nil, false, apierr.Wrap(err, apierr.TypeInvalidRequest, "encode deepseek content blocks")
 	}
 	return encoded, true, nil
+}
+
+// dropCacheControl removes a cache breakpoint, which DeepSeek ignores where it
+// documents it, from a block type for which it does not.
+func dropCacheControl(block map[string]json.RawMessage) bool {
+	_, ok := block["cache_control"]
+	delete(block, "cache_control")
+	return ok
 }
 
 func markToolErrorContent(raw json.RawMessage, field string) (json.RawMessage, error) {

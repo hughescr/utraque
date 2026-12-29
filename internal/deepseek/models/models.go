@@ -28,21 +28,27 @@ type Model struct {
 	// SupportsImages reports whether the model accepts image content blocks.
 	// The request rewriter refuses images for a model that does not.
 	SupportsImages bool
+	// SupportsDeferredTools reports whether the model honours defer_loading and
+	// loads a deferred tool when a tool_reference names it. A model that does
+	// not ignores the flag and reads the reference as plain text.
+	SupportsDeferredTools bool
 }
 
 // catalog is the closed list, in the order the picker and the 404 body list
 // them.
 var catalog = []Model{
 	{
-		ID:             "deepseek-flash",
-		Aliases:        []string{"deepseek-v4-flash", "deepseek-v4-flash-vision-exp"},
-		DisplayName:    "DeepSeek V4.1 Flash",
-		SupportsImages: true,
+		ID:                    "deepseek-flash",
+		Aliases:               []string{"deepseek-v4-flash", "deepseek-v4-flash-vision-exp"},
+		DisplayName:           "DeepSeek V4.1 Flash",
+		SupportsImages:        true,
+		SupportsDeferredTools: true,
 	},
 	{
-		ID:             "deepseek-v4-pro",
-		DisplayName:    "DeepSeek V4 Pro 0813",
-		SupportsImages: false,
+		ID:                    "deepseek-v4-pro",
+		DisplayName:           "DeepSeek V4 Pro 0813",
+		SupportsImages:        false,
+		SupportsDeferredTools: false,
 	},
 }
 

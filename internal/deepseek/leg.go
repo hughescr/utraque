@@ -131,6 +131,7 @@ func (l *Leg) CountTokens(w http.ResponseWriter, r *http.Request, rq *router.Req
 	if err := json.Unmarshal(rewritten, &request); err != nil {
 		return apierr.Wrap(err, apierr.TypeInvalidRequest, "request body is not a valid count_tokens request")
 	}
+	countDocumentsAsText(&request)
 	body, err := json.Marshal(tokens.Count(l.estimator, &request))
 	if err != nil {
 		return apierr.Wrap(err, apierr.TypeAPI, "encoding the deepseek token estimate failed")

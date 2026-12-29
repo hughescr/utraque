@@ -17,19 +17,21 @@ import (
 //	{"type":"tool_addition","tool":{"type":"tool_reference","name":"x"}}
 //	{"type":"tool_removal","tool":{"type":"tool_reference","name":"x"}}
 //
-// DeepSeek's Anthropic-compatible endpoint documents none of them and has no
-// per-turn tool list. The mapping that keeps their meaning is to advertise, in
-// the top-level tools array, the tools that are active once every block has
-// been applied in message order (aschema.ToolSet holds the rules, shared with
-// the Codex leg):
+// DeepSeek's Anthropic-compatible endpoint applies only the second, and only
+// for a deferred tool on deepseek-flash. A request whose changes are all of that
+// kind keeps its blocks (toolChangesLoadNatively decides). For any other, the
+// mapping that keeps their meaning is to advertise, in the top-level tools
+// array, the tools that are active once every block has been applied in message
+// order (aschema.ToolSet holds the rules, shared with the Codex leg):
 //
 //   - an addition with a definition is hoisted into the tools array, after the
 //     tools the request declared and in conversation order, so the model can
-//     call the tool; a name that is already active keeps its first declaration;
+//     call the tool; a name that is already active keeps its first declaration,
+//     without its defer_loading flag;
 //   - an addition by reference names a tool the request or an earlier block
-//     declared (deferred, typically, or removed since); DeepSeek has no
-//     deferral, so the declaration loses its defer_loading flag and the tool is
-//     active and callable;
+//     declared (deferred, typically, or removed since); the block that would
+//     load it is taken out, so the declaration loses its defer_loading flag and
+//     the tool is active and callable;
 //   - a removal takes the tool out of the tools array. Its definition stays
 //     known, so a later addition by reference or by definition brings it back.
 //     Earlier tool_use and tool_result blocks for the tool stay in the history;
@@ -191,9 +193,10 @@ func hoistFromMessage(message map[string]json.RawMessage, mi int, tools *[]map[s
 			} else {
 				(*tools)[edit.Slot] = target.Definition
 			}
-		case kind == aschema.BlockToolAddition && checked.Type == aschema.ToolTargetReference:
-			// An addition by reference: the tool is callable now, so it cannot stay
-			// deferred.
+		case kind == aschema.BlockToolAddition:
+			// An addition by reference, or a definition of a tool that is already
+			// active: the first declaration stands, but the tool is callable now, so
+			// it cannot stay deferred.
 			delete((*tools)[edit.Slot], "defer_loading")
 		}
 	}

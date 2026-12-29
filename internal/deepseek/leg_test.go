@@ -281,7 +281,12 @@ func TestToolReferencesBecomeTextWhenSchemasRemainAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, model := range []string{"deepseek-flash", "deepseek-v4-pro"} {
+	// Flash loads these references itself (TestDeferredToolReferences) unless a
+	// server tool is declared beside the deferred tools.
+	for model, extraTool := range map[string]string{
+		"deepseek-v4-pro": "",
+		"deepseek-flash":  `,{"type":"deepseek_web_search","name":"deepseek_web_search"}`,
+	} {
 		t.Run(model, func(t *testing.T) {
 			gotBody := make(chan []byte, 1)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -295,7 +300,7 @@ func TestToolReferencesBecomeTextWhenSchemasRemainAvailable(t *testing.T) {
 			body := `{"model":"` + model + `","max_tokens":16,"tools":[` +
 				`{"name":"ToolSearch","description":"Find tools","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},` +
 				`{"name":"WebSearch","description":"Search the web","defer_loading":true,"input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},` +
-				`{"name":"WebFetch","description":"Fetch a URL","defer_loading":true,"input_schema":{"type":"object","properties":{"url":{"type":"string"}}}}],` +
+				`{"name":"WebFetch","description":"Fetch a URL","defer_loading":true,"input_schema":{"type":"object","properties":{"url":{"type":"string"}}}}` + extraTool + `],` +
 				`"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_00_q0GdFBXOSD1d3nfaTZ4V8104","name":"ToolSearch","input":{"query":"select:WebSearch,WebFetch"}}]},` +
 				`{"role":"user","content":` + string(observedContent) + `}]}`
 			if _, err := callLeg(t, testLeg(t, upstream.URL), model, body, false, false, nil); err != nil {
@@ -320,7 +325,7 @@ func TestToolReferencesBecomeTextWhenSchemasRemainAvailable(t *testing.T) {
 			if raw := <-gotBody; json.Unmarshal(raw, &request) != nil {
 				t.Fatalf("invalid rewritten request: %s", raw)
 			}
-			if len(request.Tools) != 3 || request.Tools[1].Name != "WebSearch" || request.Tools[1].InputSchema.Type != "object" ||
+			if len(request.Tools) < 3 || request.Tools[1].Name != "WebSearch" || request.Tools[1].InputSchema.Type != "object" ||
 				request.Tools[1].InputSchema.Properties["query"].Type != "string" || request.Tools[2].Name != "WebFetch" ||
 				request.Tools[2].InputSchema.Type != "object" || request.Tools[2].InputSchema.Properties["url"].Type != "string" {
 				t.Fatalf("discovered tool schemas did not reach DeepSeek intact: %+v", request.Tools)

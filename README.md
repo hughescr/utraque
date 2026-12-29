@@ -188,14 +188,34 @@ non-default `service_tier`, MCP/container requests, structured `output_config`, 
 serial tool calls, and text citations. Because DeepSeek ignores
 `tool_result.is_error`, utraque removes that flag and prefixes failed tool output
 with `[tool error]` so ordinary tool failures keep their meaning across turns.
-Claude Code's client-side tool search returns discovered names as nested
-`tool_reference` blocks, which [DeepSeek's compatibility table](https://api-docs.deepseek.com/guides/anthropic_api/)
-does not document. Utraque rewrites each reference as an explicit text marker
-only when the same request still includes that tool's supported top-level
-`input_schema`, and removes `defer_loading` from referenced definitions because
-DeepSeek has no documented deferral mechanism. The model therefore receives
-both the discovery result and the callable definition. Missing definitions and
-unknown content-block types remain request errors rather than being forwarded.
+
+**Deferred tools.** Claude Code's client-side tool search returns discovered
+names as nested `tool_reference` blocks. [DeepSeek documents](https://api-docs.deepseek.com/guides/tool_calls)
+these, and `defer_loading`, for `deepseek-flash`: a deferred tool stays out of
+the prompt until a reference loads it, and loading it leaves the cached prefix
+valid. On Flash, utraque therefore forwards a reference as it is, and its tool
+keeps `defer_loading`, when all of these hold: the tool is declared at the top
+level with `defer_loading: true` and an `input_schema`; the request also has a
+tool that is not deferred and declares no server tool; and every `tool_result`
+that names the tool is a successful one that holds only references. Otherwise,
+and always on `deepseek-v4-pro`, which ignores deferral, every reference to that
+tool becomes an explicit text marker and its definition loses `defer_loading`,
+so the model receives both the discovery result and the callable definition.
+DeepSeek refuses deferred tools beside its web server tools, or with no tool that
+is not deferred, so when a request declares a server tool or defers every tool,
+all its tools lose `defer_loading`, referenced or not. Utraque also drops
+`type: "custom"` from tool definitions, which DeepSeek answers with a `422`. A
+reference to a tool that the request does not declare is a `400`, as is an
+unknown content-block type.
+
+**Documents.** [DeepSeek accepts](https://api-docs.deepseek.com/guides/anthropic_api)
+a `document` block in a user message with a `text` source, and utraque forwards
+it on both models. A `title` or `context`, which DeepSeek does not document,
+goes in a text block before the document instead. A text document inside a
+`tool_result` becomes a text block. Enabled citations are a `400`, and so is
+every other source: a PDF or a URL, because DeepSeek refuses them, and a `file`,
+because DeepSeek means an upload to its own Files API, which utraque does not
+use. The error names the source type; paste the document's text instead.
 
 DeepSeek also validates every tool schema `pattern` as a regular expression
 before the model runs, in a dialect that is not quite the one Anthropic
@@ -211,13 +231,19 @@ message in `messages[]`, as `tool_addition` and `tool_removal` blocks:
 defines a tool inline, `{"type":"tool_addition","tool":{"type":"tool_reference","name":"x"}}`
 announces one the request already declares, and
 `{"type":"tool_removal","tool":{"type":"tool_reference","name":"x"}}` retires one.
-Neither the Responses API nor DeepSeek's endpoint has a per-turn tool list, so
-the GPT and DeepSeek legs both do the same thing: they advertise upstream the
-tools that are active once every block has been applied in message order. An
+`deepseek-flash` applies a reference addition itself. When a request's only
+changes are reference additions of deferred tools that Flash can load (see
+*Deferred tools*), each in a system message that is neither the first message nor
+between a `tool_use` and its `tool_result`, utraque forwards the blocks and
+leaves the `tools` array alone, so the prompt cache stays valid. DeepSeek
+supports neither removals nor inline definitions, so one of those, or any other
+change, puts the whole request on the path that the GPT leg and
+`deepseek-v4-pro` always use: utraque advertises upstream the tools that are
+active once every block has been applied in message order. An
 inline definition moves into the top-level `tools` array, after the declared
 tools and in conversation order (while a name is active its first declaration
-wins); a reference addition just needs its tool known, and on DeepSeek loses its
-`defer_loading` flag; a removal takes the tool out of the `tools` array. Earlier
+wins); a reference addition just needs its tool known; on DeepSeek either kind of
+addition clears the tool's `defer_loading` flag; a removal takes the tool out of the `tools` array. Earlier
 `tool_use` and `tool_result` blocks for a removed tool stay in the history. A
 removed tool stays known, so a later reference addition brings it back where it
 was declared, and a later definition brings it back with that new definition;
