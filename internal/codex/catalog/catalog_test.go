@@ -146,11 +146,11 @@ func eventually(t *testing.T, timeout time.Duration, cond func() bool) {
 
 func solModel() cschema.CatalogModel {
 	return cschema.CatalogModel{Slug: "gpt-5.6-sol", Visibility: "list", ContextWindow: 400000,
-		DefaultReasoningLevel: "low", Priority: 10}
+		DefaultReasoningLevel: "low", Priority: 1}
 }
 
 func terraModel() cschema.CatalogModel {
-	return cschema.CatalogModel{Slug: "gpt-5.6-terra", Visibility: "list", Priority: 8}
+	return cschema.CatalogModel{Slug: "gpt-5.6-terra", Visibility: "list", Priority: 2}
 }
 
 // --- fetch + header tests -------------------------------------------------
@@ -423,6 +423,9 @@ func TestFetchWritesInteroperableDiskCache(t *testing.T) {
 	if err := json.Unmarshal(b, &cache); err != nil {
 		t.Fatalf("unmarshal cache: %v", err)
 	}
+	if cache.Revision != cschema.CacheRevision {
+		t.Errorf("Revision = %d, want %d", cache.Revision, cschema.CacheRevision)
+	}
 	// Interop shape: the four Codex CLI keys are all present.
 	if cache.ClientVersion != "utraque-test" {
 		t.Errorf("ClientVersion = %q", cache.ClientVersion)
@@ -450,6 +453,7 @@ func TestFreshDiskCacheServedWithoutNetwork(t *testing.T) {
 
 	// Pre-write a cache dated exactly "now" so it is within TTL.
 	cache := cschema.Cache{
+		Revision:      cschema.CacheRevision,
 		AccountScope:  fakeCred().Scope(),
 		Endpoint:      "http://catalog.invalid",
 		ClientVersion: "x",
@@ -486,16 +490,95 @@ func TestFreshDiskCacheServedWithoutNetwork(t *testing.T) {
 	}
 }
 
+func TestOldRevisionDiskCacheServesStaleAndRefreshesUnconditionally(t *testing.T) {
+	const baseURL = "http://catalog.invalid"
+	const version = "utraque-test"
+	const liveBody = `{"models":[{"slug":"gpt-5.6-terra","multi_agent_reasoning_effort":"xhigh"}]}`
+	for _, tc := range []struct {
+		name string
+		down bool
+	}{
+		{"backend down", true},
+		{"backend healthy", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newClock()
+			cred := fakeCred()
+			cachePath := filepath.Join(t.TempDir(), "utraque-models_cache.json")
+			old := cschema.Cache{
+				Revision:     cschema.CacheRevision - 1,
+				AccountScope: cred.Scope(), Endpoint: baseURL, ClientVersion: version,
+				ETag: `W/"old"`, FetchedAt: clk.now(), Models: []cschema.CatalogModel{solModel()},
+			}
+			data, err := json.Marshal(old)
+			if err != nil {
+				t.Fatalf("marshal old cache: %v", err)
+			}
+			if err := os.WriteFile(cachePath, data, 0o600); err != nil {
+				t.Fatalf("write old cache: %v", err)
+			}
+
+			requests := make(chan http.Header, 1)
+			fetched := make(chan *catalog.Failure, 1)
+			c := catalog.New(catalog.Options{
+				BaseURL: baseURL, CacheFile: cachePath, ClientVersion: version, Now: clk.now,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					requests <- r.Header.Clone()
+					if tc.down {
+						return nil, errors.New("backend unavailable")
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(liveBody))}, nil
+				})},
+				OnFetch: func(_ string, _ int, failure *catalog.Failure) { fetched <- failure },
+			})
+
+			models, err := c.Models(t.Context(), cred)
+			if err != nil || len(models) != 1 || models[0].Slug != solModel().Slug {
+				t.Fatalf("Models from old cache = %+v, %v; want the stale Sol model", models, err)
+			}
+			select {
+			case failure := <-fetched:
+				if tc.down && (failure == nil || failure.Code() != "transport") {
+					t.Fatalf("refresh failure = %v, want transport failure", failure)
+				}
+				if !tc.down && failure != nil {
+					t.Fatalf("healthy backend refresh failed: %v", failure)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("old revision did not trigger a refresh despite its fresh timestamp")
+			}
+			select {
+			case header := <-requests:
+				if values := header.Values("If-None-Match"); len(values) != 0 {
+					t.Errorf("refresh sent If-None-Match: %q; want unconditional fetch", values)
+				}
+			default:
+				t.Fatal("fetch completion was reported without an HTTP request")
+			}
+
+			if !tc.down {
+				if n, age, loaded := c.Snapshot(cred.Scope()); n != 1 || age != 0 || !loaded {
+					t.Fatalf("snapshot = %d models, age %s, loaded %v; want one freshly fetched model", n, age, loaded)
+				}
+				models, err := c.Models(t.Context(), cred)
+				if err != nil || len(models) != 1 || models[0].Slug != terraModel().Slug || models[0].MultiAgentReasoningEffort != "xhigh" {
+					t.Errorf("successful refresh did not publish the new catalog: %+v, %v", models, err)
+				}
+			}
+		})
+	}
+}
+
 // --- registry population tests --------------------------------------------
 
 func TestPopulateRegistryTiersAndVisibility(t *testing.T) {
 	reg := router.NewRegistry()
 	models := []cschema.CatalogModel{
-		{Slug: "gpt-5.6-sol", Visibility: "list", Priority: 10},
-		{Slug: "gpt-5.7-sol", Visibility: "list", Priority: 1}, // newer version wins bare despite lower priority
-		{Slug: "gpt-5.5", Visibility: "list"},
-		{Slug: "gpt-5.4-mini", Visibility: "list"},
-		{Slug: "gpt-5.9-ghost", Visibility: "hide", Priority: 99}, // hidden -> not advertised at all
+		{Slug: "gpt-5.6-sol", Visibility: "list", Priority: 1},
+		{Slug: "gpt-5.7-sol", Visibility: "list", Priority: 2}, // newer version wins bare despite ranking behind 5.6
+		{Slug: "gpt-5.5", Visibility: "list", Priority: 3},
+		{Slug: "gpt-5.4-mini", Visibility: "list", Priority: 4},
+		{Slug: "gpt-5.9-ghost", Visibility: "hide", Priority: 5}, // hidden -> not advertised at all
 	}
 	catalog.PopulateRegistry(reg, models)
 
@@ -529,19 +612,29 @@ func TestPopulateRegistryTiersAndVisibility(t *testing.T) {
 }
 
 func TestPopulateRegistryPriorityBreaksSameVersionTie(t *testing.T) {
-	reg := router.NewRegistry()
-	// Two irregular slugs the grammar can't parse, pinned via overrides to the
-	// SAME codename+version, so only priority separates them for the bare name.
-	reg.SetOverride("gpt-5.6-zed-a", "zed", "5.6", "")
-	reg.SetOverride("gpt-5.6-zed-b", "zed", "5.6", "")
-	models := []cschema.CatalogModel{
-		{Slug: "gpt-5.6-zed-a", Visibility: "list", Priority: 3},
-		{Slug: "gpt-5.6-zed-b", Visibility: "list", Priority: 9},
-	}
-	catalog.PopulateRegistry(reg, models)
-
-	if u, ok := reg.Resolve("zed"); !ok || u != "gpt-5.6-zed-b" {
-		t.Errorf(`Resolve("zed") = (%q, %v), want ("gpt-5.6-zed-b", true) — higher priority wins the tie`, u, ok)
+	const a, b = "gpt-5.6-zed-a", "gpt-5.6-zed-b"
+	for _, tc := range []struct {
+		name         string
+		prioA, prioB int
+		want         string
+	}{
+		{"foremost priority wins", 2, 1, b},
+		{"unnumbered model ranks last", 0, 2, b},
+		{"unnumbered model cannot displace a numbered model", 2, 0, a},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := router.NewRegistry()
+			// The overrides give both slugs the same codename and version.
+			reg.SetOverride(a, "zed", "5.6", "")
+			reg.SetOverride(b, "zed", "5.6", "")
+			catalog.PopulateRegistry(reg, []cschema.CatalogModel{
+				{Slug: a, Visibility: "list", Priority: tc.prioA},
+				{Slug: b, Visibility: "list", Priority: tc.prioB},
+			})
+			if u, ok := reg.Resolve("zed"); !ok || u != tc.want {
+				t.Errorf(`Resolve("zed") = (%q, %v), want (%q, true)`, u, ok, tc.want)
+			}
+		})
 	}
 }
 
@@ -599,7 +692,7 @@ func TestDiskCacheIgnoredOnClientVersionMismatch(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	// A fresh same-account disk cache tagged with an OLD client version.
-	cache := cschema.Cache{Endpoint: srv.URL, AccountScope: fakeCred().Scope(), ClientVersion: "old", ETag: `W/"d"`, FetchedAt: clk.now(), Models: []cschema.CatalogModel{solModel()}}
+	cache := cschema.Cache{Revision: cschema.CacheRevision, Endpoint: srv.URL, AccountScope: fakeCred().Scope(), ClientVersion: "old", ETag: `W/"d"`, FetchedAt: clk.now(), Models: []cschema.CatalogModel{solModel()}}
 	b, _ := json.Marshal(cache)
 	if err := os.WriteFile(cachePath, b, 0o644); err != nil {
 		t.Fatal(err)
@@ -703,7 +796,7 @@ func TestClientVersionFuncRunsOnlyForAFetch(t *testing.T) {
 	fake := newFakeCatalog(t, []cschema.CatalogModel{solModel()}, `W/"v1"`)
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
-	cache := cschema.Cache{Endpoint: srv.URL, AccountScope: fakeCred().Scope(), ClientVersion: "0.155.0", ETag: `W/"d"`, FetchedAt: clk.now(), Models: []cschema.CatalogModel{solModel()}}
+	cache := cschema.Cache{Revision: cschema.CacheRevision, Endpoint: srv.URL, AccountScope: fakeCred().Scope(), ClientVersion: "0.155.0", ETag: `W/"d"`, FetchedAt: clk.now(), Models: []cschema.CatalogModel{solModel()}}
 	b, _ := json.Marshal(cache)
 	if err := os.WriteFile(cachePath, b, 0o644); err != nil {
 		t.Fatal(err)
@@ -820,7 +913,7 @@ func TestDiskCacheIgnoredWhenFetchedAtInFuture(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 
-	cache := cschema.Cache{Endpoint: srv.URL, AccountScope: fakeCred().Scope(), ETag: `W/"d"`, FetchedAt: clk.now().Add(time.Hour), Models: []cschema.CatalogModel{solModel()}}
+	cache := cschema.Cache{Revision: cschema.CacheRevision, Endpoint: srv.URL, AccountScope: fakeCred().Scope(), ETag: `W/"d"`, FetchedAt: clk.now().Add(time.Hour), Models: []cschema.CatalogModel{solModel()}}
 	b, _ := json.Marshal(cache)
 	if err := os.WriteFile(cachePath, b, 0o644); err != nil {
 		t.Fatal(err)

@@ -58,14 +58,14 @@ func TestKnownAnswers(t *testing.T) {
 	}
 }
 
-// fixtureRequest is a realistic translated turn: instructions, a tool set with
+// fixtureRequest is a realistic translated turn: a system prompt, a tool set with
 // a real schema, a user message, a replayed encrypted reasoning item, a
 // function call and its output, and an image part.
 func fixtureRequest(blob string) *cschema.ResponsesRequest {
 	return &cschema.ResponsesRequest{
-		Model:        "gpt-5.6-sol",
-		Instructions: "You are Claude Code, Anthropic's official CLI for Claude.\n\nAlways answer tersely.",
+		Model: "gpt-5.6-sol",
 		Input: []cschema.InputItem{
+			cschema.MessageItem(cschema.RoleDeveloper, cschema.InputText("You are Claude Code, Anthropic's official CLI for Claude.\n\nAlways answer tersely.")),
 			cschema.MessageItem(aschema.RoleUser, cschema.InputText("Which file holds the port?")),
 			cschema.ReasoningItem("rs_abc123", blob),
 			cschema.MessageItem(aschema.RoleAssistant, cschema.OutputText("Let me look.")),
@@ -108,7 +108,8 @@ func TestLowerBoundRule(t *testing.T) {
 	}
 
 	noImage := fixtureRequest("")
-	noImage.Input[5].Content = noImage.Input[5].Content[:1]
+	last := &noImage.Input[len(noImage.Input)-1]
+	last.Content = last.Content[:1]
 	if got := e.EstimateRequest(noImage); got != noBlob {
 		t.Errorf("the image data URL changed the count: %d with, %d without", noBlob, got)
 	}
@@ -117,7 +118,7 @@ func TestLowerBoundRule(t *testing.T) {
 	// walk, so they are checked separately below; here the item fields.
 	req := fixtureRequest("")
 	fields := []string{
-		req.Instructions,
+		"You are Claude Code, Anthropic's official CLI for Claude.\n\nAlways answer tersely.",
 		"Which file holds the port?",
 		"Let me look.",
 		"Grep", `{"pattern":"8317","path":"internal/config"}`,
@@ -443,6 +444,29 @@ func TestHeuristicOverheadsApply(t *testing.T) {
 	}}
 	if got := (tokens.CharsPerToken{PerItemOverhead: -1}).EstimateRequest(img); got != tokens.DefaultImageTokens {
 		t.Errorf("request image = %d, want the flat %d", got, tokens.DefaultImageTokens)
+	}
+}
+
+func TestInputFileIsCountedLikeAnImage(t *testing.T) {
+	exact := exact(t)
+	heuristic := tokens.CharsPerToken{PerItemOverhead: -1, ImageTokens: 321}
+	for _, tc := range []struct {
+		name string
+		part cschema.ContentPart
+	}{
+		{"image", cschema.InputImage("data:image/png;base64," + strings.Repeat("A", 1000))},
+		{"inline file", cschema.InputFile("document.pdf", "data:application/pdf;base64,"+strings.Repeat("A", 1000))},
+		{"file URL", cschema.InputFileURL("https://example.invalid/document.pdf")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &cschema.ResponsesRequest{Input: []cschema.InputItem{cschema.MessageItem(aschema.RoleUser, tc.part)}}
+			if got := exact.EstimateRequest(req); got != 0 {
+				t.Errorf("exact estimate = %d, want lower bound 0", got)
+			}
+			if got := heuristic.EstimateRequest(req); got != heuristic.ImageTokens {
+				t.Errorf("heuristic estimate = %d, want flat image cost %d", got, heuristic.ImageTokens)
+			}
+		})
 	}
 }
 

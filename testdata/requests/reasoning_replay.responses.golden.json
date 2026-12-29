@@ -1,7 +1,16 @@
 {
   "model": "gpt-5.6-sol",
-  "instructions": "You are a helpful assistant.",
   "input": [
+    {
+      "type": "message",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "You are a helpful assistant."
+        }
+      ]
+    },
     {
       "type": "message",
       "role": "user",
@@ -66,7 +75,7 @@
   "include": [
     "reasoning.encrypted_content"
   ],
-  "prompt_cache_key": "utq-507508c4d8e8edbb2c44fe299546f59b",
+  "prompt_cache_key": "utq-4fa89377a6b56314aff6eb6a003f905c",
   "store": false,
   "stream": true
 }

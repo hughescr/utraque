@@ -1,7 +1,16 @@
 {
   "model": "gpt-5.6-sol",
-  "instructions": "First instruction.\n\nSecond instruction.",
   "input": [
+    {
+      "type": "message",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "First instruction.\n\nSecond instruction."
+        }
+      ]
+    },
     {
       "type": "message",
       "role": "user",
@@ -19,7 +28,7 @@
   "include": [
     "reasoning.encrypted_content"
   ],
-  "prompt_cache_key": "utq-3f83de65773606a33b9cbefecece18fa",
+  "prompt_cache_key": "utq-dd4d83c5252b10ea6a044be6f546e0ee",
   "store": false,
   "stream": true
 }

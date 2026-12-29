@@ -35,30 +35,30 @@ func codexFixture() []cschema.CatalogModel {
 	return []cschema.CatalogModel{
 		{
 			Slug: "gpt-5.6-sol", DisplayName: "GPT-5.6-Sol", Visibility: cschema.VisibilityList,
-			ContextWindow: 400000, DefaultReasoningLevel: "low", Priority: 10,
+			ContextWindow: 400000, DefaultReasoningLevel: "low", Priority: 1,
 			SupportedReasoningLevels: []cschema.ReasoningLevel{
-				{Effort: "low"}, {Effort: "medium"}, {Effort: "high"}, {Effort: "max"}, {Effort: "ultra"},
+				{Effort: "low"}, {Effort: "medium"}, {Effort: "high"}, {Effort: "max"}, {Effort: "ultra"}, {Effort: "persistent"},
 			},
 		},
 		{
 			Slug: "gpt-5.6-terra", DisplayName: "GPT-5.6-Terra", Visibility: cschema.VisibilityList,
-			ContextWindow: 400000, DefaultReasoningLevel: "medium", Priority: 9,
+			ContextWindow: 400000, DefaultReasoningLevel: "medium", Priority: 2,
 			SupportedReasoningLevels: []cschema.ReasoningLevel{{Effort: "medium"}, {Effort: "high"}},
 		},
 		{
 			Slug: "gpt-5.5", DisplayName: "GPT-5.5", Visibility: cschema.VisibilityList,
-			ContextWindow: 400000, DefaultReasoningLevel: "medium", Priority: 5,
+			ContextWindow: 400000, DefaultReasoningLevel: "medium", Priority: 3,
 			SupportedReasoningLevels: []cschema.ReasoningLevel{{Effort: "low"}, {Effort: "medium"}, {Effort: "high"}},
 		},
 		{
 			Slug: "gpt-5.4-mini", DisplayName: "GPT-5.4-Mini", Visibility: cschema.VisibilityList,
-			ContextWindow: 272000, DefaultReasoningLevel: "medium", Priority: 2,
+			ContextWindow: 272000, DefaultReasoningLevel: "medium", // no catalog priority
 			SupportedReasoningLevels: []cschema.ReasoningLevel{{Effort: "medium"}},
 		},
 		{
 			// Hidden, and a slug the alias grammar cannot parse on its own.
 			Slug: "gpt-5.3-codex-spark", DisplayName: "GPT-5.3-Codex-Spark", Visibility: cschema.VisibilityHide,
-			ContextWindow: 272000, DefaultReasoningLevel: "medium", Priority: 1,
+			ContextWindow: 272000, DefaultReasoningLevel: "medium", Priority: 4,
 			SupportedReasoningLevels: []cschema.ReasoningLevel{{Effort: "medium"}, {Effort: "high"}},
 		},
 	}
@@ -456,6 +456,7 @@ func TestAliasStrategies(t *testing.T) {
 			wantAbsent: []string{
 				// terra tops out at high in the fixture.
 				"anthropic-compat.terra-ultra",
+				"anthropic-compat.sol-persistent", "anthropic-compat.sol-5.6-persistent",
 			},
 		},
 		{
@@ -493,11 +494,16 @@ func TestAliasStrategies(t *testing.T) {
 	}
 }
 
-func TestCodexRowsLeadWithTheHighestPriorityModel(t *testing.T) {
+func TestCodexRowsFollowCatalogPriorityOrder(t *testing.T) {
 	loadRegistry(t)
+	catalog := discovery.CodexCatalogFunc(func(context.Context) ([]cschema.CatalogModel, error) {
+		models := codexFixture()
+		// The input order itself must not determine the picker order.
+		return []cschema.CatalogModel{models[3], models[1], models[2], models[0], models[4]}, nil
+	})
 	h := mustHandler(t, discovery.Options{
 		CatalogMode: discovery.CatalogModeStatic,
-		Codex:       codexOK(),
+		Codex:       catalog,
 	})
 	resp := h.Models(t.Context(), testCred, anthropic.RequestOptions{})
 
@@ -507,16 +513,14 @@ func TestCodexRowsLeadWithTheHighestPriorityModel(t *testing.T) {
 			codexIDs = append(codexIDs, m.ID)
 		}
 	}
-	if len(codexIDs) == 0 {
-		t.Fatal("no codex rows")
+	want := []string{
+		"anthropic-compat.sol", "anthropic-compat.sol-5.6", // priority 1
+		"anthropic-compat.terra", "anthropic-compat.terra-5.6", // priority 2
+		"anthropic-compat.5.5",      // priority 3
+		"anthropic-compat.5.4-mini", // unspecified priority ranks last
 	}
-	// sol has the highest catalog priority in the fixture (10).
-	if codexIDs[0] != "anthropic-compat.sol" {
-		t.Errorf("first codex row = %q, want anthropic-compat.sol; order = %v", codexIDs[0], codexIDs)
-	}
-	// 5.4-mini has the lowest listed priority (2).
-	if last := codexIDs[len(codexIDs)-1]; last != "anthropic-compat.5.4-mini" {
-		t.Errorf("last codex row = %q, want anthropic-compat.5.4-mini; order = %v", last, codexIDs)
+	if !reflect.DeepEqual(codexIDs, want) {
+		t.Errorf("Codex picker order = %v, want %v", codexIDs, want)
 	}
 }
 
@@ -639,8 +643,8 @@ func TestIncludeHiddenOffersHiddenModelsAndTheyStillRoute(t *testing.T) {
 func TestStaticModelListIsExactlyTheFourCurrentModels(t *testing.T) {
 	want := []anthropic.CatalogModel{
 		{ID: "claude-fable-5-2", DisplayName: "Fable 5.2", Type: "model"},
-		{ID: "claude-opus-5-5", DisplayName: "Opus 5.5", Type: "model"},
-		{ID: "claude-sonnet-5-5", DisplayName: "Sonnet 5.5", Type: "model"},
+		{ID: "claude-opus-5-6", DisplayName: "Opus 5.6", Type: "model"},
+		{ID: "claude-sonnet-5-6", DisplayName: "Sonnet 5.6", Type: "model"},
 		{ID: "claude-haiku-5-5", DisplayName: "Haiku 5.5", Type: "model"},
 	}
 	got := discovery.StaticAnthropicModels()
@@ -833,7 +837,7 @@ func TestUpstreamCatalogIsReadWithTheClientsOwnCredential(t *testing.T) {
 		t.Errorf("upstream model missing from the merge; ids = %v", ids(resp))
 	}
 	// Merge mode also keeps the static entries upstream did not mention.
-	if !hasID(resp, "claude-opus-5-5") {
+	if !hasID(resp, "claude-opus-5-6") {
 		t.Errorf("static model missing from the merge; ids = %v", ids(resp))
 	}
 }
@@ -849,7 +853,7 @@ func TestNoCredentialSkipsTheUpstreamReadEntirely(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Errorf("upstream was contacted %d times without a credential", hits.Load())
 	}
-	if !hasID(resp, "claude-opus-5-5") {
+	if !hasID(resp, "claude-opus-5-6") {
 		t.Errorf("static fallback missing; ids = %v", ids(resp))
 	}
 }
@@ -864,7 +868,7 @@ func TestUpstreamFailureFallsBackToStaticAndIsNegativeCached(t *testing.T) {
 
 	for i := range 3 {
 		resp := h.Models(t.Context(), testCred, anthropic.RequestOptions{})
-		if !hasID(resp, "claude-opus-5-5") {
+		if !hasID(resp, "claude-opus-5-6") {
 			t.Fatalf("call %d: static fallback missing; ids = %v", i, ids(resp))
 		}
 	}
@@ -943,7 +947,7 @@ func TestDeadlineIsHonouredWithASlowUpstream(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("Models took %s; the %s deadline was not enforced", elapsed, deadline)
 	}
-	if !hasID(resp, "claude-opus-5-5") {
+	if !hasID(resp, "claude-opus-5-6") {
 		t.Errorf("slow upstream should have fallen back to the static list; ids = %v", ids(resp))
 	}
 	if !hasID(resp, "anthropic-compat.sol") {
@@ -974,7 +978,7 @@ func TestDeadlineIsHonouredWithASlowCodexCatalog(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("Models took %s; the %s deadline was not enforced", elapsed, deadline)
 	}
-	if !hasID(resp, "claude-opus-5-5") {
+	if !hasID(resp, "claude-opus-5-6") {
 		t.Errorf("a slow Codex read must not take the Anthropic half down with it; ids = %v", ids(resp))
 	}
 }
@@ -1010,7 +1014,7 @@ func TestNeverRedirects(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Errorf("%s: body is not JSON: %v", target, err)
 		}
-		if !hasID(resp, "claude-opus-5-5") {
+		if !hasID(resp, "claude-opus-5-6") {
 			t.Errorf("%s: expected the static fallback after the upstream redirect; ids = %v",
 				target, ids(resp))
 		}
@@ -1061,7 +1065,7 @@ func TestCodexFailureLeavesTheClaudeHalfIntact(t *testing.T) {
 		Codex:       codexFailing(),
 	})
 	resp := h.Models(t.Context(), testCred, anthropic.RequestOptions{})
-	if !hasID(resp, "claude-opus-5-5") {
+	if !hasID(resp, "claude-opus-5-6") {
 		t.Errorf("Claude rows missing; ids = %v", ids(resp))
 	}
 	for _, m := range resp.Data {
@@ -1092,22 +1096,22 @@ func TestWrongMethodIsNotARedirect(t *testing.T) {
 func TestDuplicateIDsAreEmittedOnce(t *testing.T) {
 	loadRegistry(t)
 	cat, _ := fakeAnthropic(t, upstreamModels(
-		anthropic.CatalogModel{ID: "claude-opus-5-5", DisplayName: "Opus 5.5 (upstream)"},
-		anthropic.CatalogModel{ID: "claude-opus-5-5", DisplayName: "Opus 5.5 (dup)"},
+		anthropic.CatalogModel{ID: "claude-opus-5-6", DisplayName: "Opus 5.6 (upstream)"},
+		anthropic.CatalogModel{ID: "claude-opus-5-6", DisplayName: "Opus 5.6 (dup)"},
 	))
 	h := mustHandler(t, discovery.Options{Anthropic: cat})
 	resp := h.Models(t.Context(), testCred, anthropic.RequestOptions{})
 
 	seen := 0
 	for _, m := range resp.Data {
-		if m.ID == "claude-opus-5-5" {
+		if m.ID == "claude-opus-5-6" {
 			seen++
 		}
 	}
 	if seen != 1 {
-		t.Errorf("claude-opus-5-5 appeared %d times, want 1", seen)
+		t.Errorf("claude-opus-5-6 appeared %d times, want 1", seen)
 	}
-	if got := displayOf(resp, "claude-opus-5-5"); got != "Opus 5.5 (upstream)" {
+	if got := displayOf(resp, "claude-opus-5-6"); got != "Opus 5.6 (upstream)" {
 		t.Errorf("upstream display name should win, got %q", got)
 	}
 }

@@ -47,14 +47,14 @@ func (h *Handler) codexRows(models []cschema.CatalogModel) []codexRow {
 		bySlug[slug] = m
 		slugs = append(slugs, slug)
 	}
-	// Highest catalog priority first — that is the ordering hint Codex itself
-	// publishes, and a picker should lead with the model the backend considers
-	// foremost rather than with whichever slug sorts first alphabetically.
+	// Foremost catalog priority (1) first — that is the ordering hint Codex
+	// itself publishes, and a picker should lead with the model the backend
+	// considers best rather than with whichever slug sorts first alphabetically.
 	// Equal priorities fall back to the slug so the order is deterministic.
 	sort.Slice(slugs, func(i, j int) bool {
 		pi, pj := bySlug[slugs[i]].Priority, bySlug[slugs[j]].Priority
 		if pi != pj {
-			return pi > pj
+			return router.PriorityBefore(pi, pj)
 		}
 		return slugs[i] < slugs[j]
 	})

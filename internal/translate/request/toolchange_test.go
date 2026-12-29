@@ -50,15 +50,19 @@ func TestToolAdditionFromRealShape(t *testing.T) {
 	if len(meta.ToolsRemoved) != 0 {
 		t.Errorf("ToolsRemoved = %v, want none", meta.ToolsRemoved)
 	}
-	// Only the second system message has prose, so exactly one developer item.
+	// After the opening prompt, only the text-bearing system message should
+	// produce a developer item; the tool-only one must still disappear.
+	if len(out.Input) == 0 || out.Input[0].Role != "developer" {
+		t.Fatalf("input = %+v, want an opening developer message", out.Input)
+	}
 	developer := 0
-	for _, item := range out.Input {
+	for _, item := range out.Input[1:] {
 		if item.Role == "developer" {
 			developer++
 		}
 	}
 	if developer != 1 || meta.SystemMessagesRemapped != 1 {
-		t.Errorf("developer items = %d, SystemMessagesRemapped = %d, want 1 and 1", developer, meta.SystemMessagesRemapped)
+		t.Errorf("mid-conversation developer items = %d, SystemMessagesRemapped = %d, want 1 and 1", developer, meta.SystemMessagesRemapped)
 	}
 }
 

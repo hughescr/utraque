@@ -1,7 +1,16 @@
 {
   "model": "gpt-5.6-sol",
-  "instructions": "You are Claude Code, Anthropic's official CLI for Claude.",
   "input": [
+    {
+      "type": "message",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "You are Claude Code, Anthropic's official CLI for Claude."
+        }
+      ]
+    },
     {
       "type": "message",
       "role": "user",
@@ -145,7 +154,7 @@
   "include": [
     "reasoning.encrypted_content"
   ],
-  "prompt_cache_key": "utq-117c44c89a4a48a7cb6a0d120e7bb588",
+  "prompt_cache_key": "utq-454bd5dac832195c000060b7914cdefd",
   "store": false,
   "stream": true
 }

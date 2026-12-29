@@ -19,8 +19,8 @@
 //
 // The count is of the text utraque actually sends upstream and nothing else:
 //
-//   - Every string field the backend renders in front of the model — the
-//     instructions, each message part's text, each function call's name and
+//   - Every string field the backend renders in front of the model — each
+//     message part's text (the system prompt is the first message), each function call's name and
 //     arguments, each function result's output, and each tool's name,
 //     description and the prose inside its parameter schema — is tokenized
 //     SEPARATELY and the counts summed. The backend frames each field in its
@@ -110,6 +110,8 @@ func Codex() RequestEstimator {
 //     and billed by tile geometry that cannot be known here. Reported to the
 //     visitor as an image so the fallback heuristic can charge a flat figure;
 //     the exact estimator counts it as zero, the only lower bound available.
+//   - A file part (a PDF): the backend charges its extracted text and its page
+//     images, neither of which is visible here, so it is treated as an image.
 //   - Tool schemas: visited through the visitor's Tool method rather than as
 //     one string, because the backend does not show the model the JSON text
 //     (see schemaText).
@@ -119,7 +121,6 @@ func walkFields(req *cschema.ResponsesRequest, v fieldVisitor) {
 	if req == nil {
 		return
 	}
-	v.Text(req.Instructions)
 	for i := range req.Input {
 		it := &req.Input[i]
 		v.Item()
@@ -128,7 +129,7 @@ func walkFields(req *cschema.ResponsesRequest, v fieldVisitor) {
 			for j := range it.Content {
 				p := &it.Content[j]
 				switch p.Type {
-				case cschema.PartInputImage:
+				case cschema.PartInputImage, cschema.PartInputFile:
 					v.Image()
 				default:
 					v.Text(p.Text)

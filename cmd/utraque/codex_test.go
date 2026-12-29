@@ -44,10 +44,10 @@ const codexBasePath = "/backend-api/codex"
 // assertion below relies on.
 const fakeCatalogBody = `{"models":[
   {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list",
-   "context_window":400000,"default_reasoning_level":"low","priority":10,
+   "context_window":400000,"default_reasoning_level":"low","priority":1,
    "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"max"},{"effort":"ultra"}]},
   {"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list",
-   "context_window":272000,"default_reasoning_level":"medium","priority":5,
+   "context_window":272000,"default_reasoning_level":"medium","priority":2,
    "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]}
 ]}`
 
@@ -548,10 +548,10 @@ func TestCodexStreamingProducesAnthropicSSE(t *testing.T) {
 	// What the backend actually received.
 	body := env.codex.lastBody(t)
 	var sent struct {
-		Model        string `json:"model"`
-		Instructions string `json:"instructions"`
-		Store        bool   `json:"store"`
-		Stream       bool   `json:"stream"`
+		Model        string          `json:"model"`
+		Instructions json.RawMessage `json:"instructions"`
+		Store        bool            `json:"store"`
+		Stream       bool            `json:"stream"`
 		Reasoning    *struct {
 			Effort string `json:"effort"`
 		} `json:"reasoning"`
@@ -570,8 +570,8 @@ func TestCodexStreamingProducesAnthropicSSE(t *testing.T) {
 	if sent.Model != "gpt-6.2-sol" {
 		t.Errorf("upstream model = %q, want gpt-6.2-sol", sent.Model)
 	}
-	if sent.Instructions != "You are terse." {
-		t.Errorf("instructions = %q, want the client's system prompt verbatim", sent.Instructions)
+	if sent.Instructions != nil {
+		t.Errorf("top-level instructions must be absent; got %s", sent.Instructions)
 	}
 	if sent.Store {
 		t.Error("store = true; utraque must always send store:false")
@@ -584,9 +584,15 @@ func TestCodexStreamingProducesAnthropicSSE(t *testing.T) {
 	if sent.Reasoning == nil || sent.Reasoning.Effort != "low" {
 		t.Errorf("reasoning = %+v, want the catalog default effort low", sent.Reasoning)
 	}
-	if len(sent.Input) != 1 || sent.Input[0].Role != "user" ||
-		len(sent.Input[0].Content) != 1 || sent.Input[0].Content[0].Text != "say hi" {
-		t.Errorf("input = %+v, want one user message carrying the prompt", sent.Input)
+	if len(sent.Input) != 2 {
+		t.Fatalf("input = %+v, want two messages", sent.Input)
+	}
+	for i, want := range []struct{ role, text string }{{"developer", "You are terse."}, {"user", "say hi"}} {
+		item := sent.Input[i]
+		if item.Type != "message" || item.Role != want.role || len(item.Content) != 1 ||
+			item.Content[0].Type != "input_text" || item.Content[0].Text != want.text {
+			t.Errorf("input[%d] = %+v, want a %s message with input_text %q", i, item, want.role, want.text)
+		}
 	}
 
 	if n := env.anthropicHits.Load(); n != 0 {
@@ -1197,7 +1203,7 @@ func TestLiveCatalogRepublishesTheRouterAliases(t *testing.T) {
 	// The static seed says sol is gpt-6.2-sol. This backend has retired that (and
 	// every other sol) and serves gpt-5.7-sol instead.
 	const rolled = `{"models":[
-	  {"slug":"gpt-5.7-sol","display_name":"GPT-5.7-Sol","visibility":"list","priority":10,
+	  {"slug":"gpt-5.7-sol","display_name":"GPT-5.7-Sol","visibility":"list","priority":1,
 	   "default_reasoning_level":"low",
 	   "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]}
 	]}`
@@ -1251,7 +1257,7 @@ func TestAliasOverrideFromConfigMakesAnIrregularSlugRoutable(t *testing.T) {
 	restoreRegistry(t)
 
 	const irregular = `{"models":[
-	  {"slug":"gpt-5.8-codex-ember","display_name":"Ember","visibility":"list","priority":9,
+	  {"slug":"gpt-5.8-codex-ember","display_name":"Ember","visibility":"list","priority":1,
 	   "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}]}
 	]}`
 

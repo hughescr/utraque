@@ -22,6 +22,7 @@ import (
 	"github.com/hughescr/utraque/internal/anthropic/schema"
 	"github.com/hughescr/utraque/internal/apierr"
 	"github.com/hughescr/utraque/internal/codex/auth"
+	"github.com/hughescr/utraque/internal/codex/schema"
 	"github.com/hughescr/utraque/internal/config"
 	"github.com/hughescr/utraque/internal/obs"
 	"github.com/hughescr/utraque/internal/proxyhdr"
@@ -653,10 +654,10 @@ func TestHealthzReportsCodexAuthAndCatalog(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
 		t.Fatalf("mkdir cache: %v", err)
 	}
-	cacheBody := fmt.Sprintf(`{"account_scope":%q,"endpoint":%q,"fetched_at":%q,"models":[`+
+	cacheBody := fmt.Sprintf(`{"revision":%d,"account_scope":%q,"endpoint":%q,"fetched_at":%q,"models":[`+
 		`{"slug":"gpt-5.6-sol","visibility":"list"},`+
 		`{"slug":"gpt-5.5","visibility":"list"}]}`,
-		accountscope.Key("codex", "acct-123"), config.Default().Codex.BaseURL, time.Now().Add(-30*time.Second).Format(time.RFC3339))
+		cschema.CacheRevision, accountscope.Key("codex", "acct-123"), config.Default().Codex.BaseURL, time.Now().Add(-30*time.Second).Format(time.RFC3339))
 	if err := os.WriteFile(cachePath, []byte(cacheBody), 0o600); err != nil {
 		t.Fatalf("write cache: %v", err)
 	}

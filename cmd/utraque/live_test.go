@@ -38,7 +38,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -148,6 +150,85 @@ func TestLiveContractCodexStreamEventTypes(t *testing.T) {
 		t.Errorf("/healthz reports %d unrecognised upstream event(s) %v; "+
 			"the translator dropped them silently", total, byType)
 	}
+}
+
+// TestLiveContractCodexReadsPDF proves two things only the real backend can:
+// that it reads a PDF sent as an input_file part, which OpenAI documents for its
+// public API but not for the Codex backend, and that it obeys a system prompt
+// sent as a developer message with no top-level instructions field.
+func TestLiveContractCodexReadsPDF(t *testing.T) {
+	env := newLiveEnv(t)
+	env.requireCodexCredential(t)
+
+	const codeWord, signOff = "marmalade", "zebra"
+	model := envOr(envLiveCodexModel, defaultLiveCodexModel)
+	body, err := json.Marshal(map[string]any{
+		"model": model, "max_tokens": 256, "stream": true,
+		"system": "End every reply with the word " + signOff + ".",
+		"messages": []any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "document", "source": map[string]any{
+				"type": "base64", "media_type": "application/pdf",
+				"data": base64.StdEncoding.EncodeToString(onePagePDF("The code word is " + codeWord + ".")),
+			}},
+			map[string]any{"type": "text", "text": "What is the code word in the attached PDF? If you see no PDF, say so."},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := env.post(t, string(body), nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("live %s request: status = %d, want 200; body: %s", model, resp.StatusCode, readAll(t, resp))
+	}
+	frames := readFrames(t, resp.Body)
+	assertAnthropicSSESequence(t, model, frames)
+
+	var answer strings.Builder
+	for _, f := range frames {
+		var ev struct {
+			Delta struct {
+				Text string `json:"text"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(f.data), &ev); err == nil {
+			answer.WriteString(ev.Delta.Text)
+		}
+	}
+	t.Logf("live %s answered: %q", model, answer.String())
+	for _, want := range []string{codeWord, signOff} {
+		if !strings.Contains(strings.ToLower(answer.String()), want) {
+			t.Errorf("the answer lacks %q", want)
+		}
+	}
+}
+
+// onePagePDF builds a minimal valid PDF showing one line of text, which must not
+// contain parentheses or backslashes.
+func onePagePDF(text string) []byte {
+	content := "BT /F1 24 Tf 72 700 Td (" + text + ") Tj ET"
+	objects := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R " +
+			"/Resources << /Font << /F1 5 0 R >> >> >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+	}
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objects))
+	for i, obj := range objects {
+		offsets[i] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, obj)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&b, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
+	return b.Bytes()
 }
 
 // TestLiveContractAnthropicPassthrough is the other leg: one real request to

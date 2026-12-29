@@ -625,6 +625,12 @@ func (c *Client) loadDisk(scope string) {
 			slog.Time("fetched_at", cache.FetchedAt))
 		return
 	}
+	// A file from a build that kept fewer model fields is still something to
+	// serve if the backend is unreachable, but it must be fetched again in full:
+	// no validator, and already stale.
+	if cache.Revision != cschema.CacheRevision {
+		cache.ETag, cache.FetchedAt = "", time.Time{}
+	}
 	heldVersion := cache.ClientVersion
 	if heldVersion == "" {
 		heldVersion = version
@@ -660,6 +666,7 @@ func (c *Client) stageDisk(ns state) string {
 		c.stageHook()
 	}
 	cache := cschema.Cache{
+		Revision:      cschema.CacheRevision,
 		AccountScope:  ns.scope,
 		Endpoint:      c.baseURL,
 		ClientVersion: ns.clientVersion,

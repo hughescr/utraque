@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -87,7 +88,7 @@ const (
 // billing metadata for Anthropic — client version, entrypoint, a prompt id, and
 // a "cch" value that CHANGES ON EVERY TURN of a conversation.
 //
-// It is dropped from the Codex leg's instructions, for two reasons that point
+// It is dropped from the Codex leg's system prompt, for two reasons that point
 // the same way. It is addressed to Anthropic's billing system and means nothing
 // to the Codex backend, so it is not instruction content by any reading. And it
 // sits FIRST, so a value that changes every turn changes the opening tokens of
@@ -100,7 +101,7 @@ const (
 const billingHeaderPrefix = "x-anthropic-billing-header:"
 
 // DroppedBillingHeader records that a client billing-metadata system block was
-// dropped from the instructions. See billingHeaderPrefix.
+// dropped from the system prompt. See billingHeaderPrefix.
 const DroppedBillingHeader = "system:billing-header"
 
 // DroppedImageEmptyMediaType is the Metadata.DroppedImages reason recorded
@@ -109,6 +110,11 @@ const DroppedBillingHeader = "system:billing-header"
 // vision backends reject, so the image is dropped instead of emitted and this
 // reason is recorded so the loss is visible to logging.
 const DroppedImageEmptyMediaType = "image: empty media_type or data"
+
+// DroppedImageUnsupportedSource is the Metadata.DroppedImages reason for an
+// image inside a document whose source the Codex backend cannot read, such as
+// an Anthropic Files API id.
+const DroppedImageUnsupportedSource = "image: missing or unsupported source"
 
 // ErrToolChange wraps the error Translate returns for a malformed
 // tool_addition or tool_removal block. It is the client's mistake, so a leg
@@ -164,7 +170,7 @@ type Metadata struct {
 	DroppedParams []string
 	// DroppedSystemBlocks records, as "system:<block_type>" markers (and
 	// DroppedBillingHeader), each system block that was dropped from the joined
-	// instructions by joinSystem.
+	// system prompt by joinSystem.
 	DroppedSystemBlocks []string
 	// SystemMessagesRemapped counts messages[] entries that arrived with role
 	// "system" (the mid-conversation-system beta) and were emitted as developer
@@ -194,6 +200,9 @@ type Metadata struct {
 	// was dropped instead of emitted. The image itself is NOT emitted — this
 	// is the only trace that it existed in the request.
 	DroppedImages []string
+	// DroppedDocuments records why each document block that could not be sent was
+	// replaced by a "[document not delivered: ...]" note (see documentParts).
+	DroppedDocuments []string
 	// InlineToolsHoisted names, in conversation order, the tools that
 	// tool_addition blocks defined inline and that were moved into the
 	// Responses tools array (a tool removed afterwards is not listed).
@@ -232,12 +241,11 @@ func Translate(req *aschema.MessagesRequest, dec router.Decision, model cschema.
 
 	var meta Metadata
 
-	instructions, systemDropped := joinSystem(req.System)
+	system, systemDropped := joinSystem(req.System)
 	out := &cschema.ResponsesRequest{
-		Model:        dec.UpstreamModel,
-		Instructions: instructions,
-		Store:        false,
-		Stream:       true,
+		Model:  dec.UpstreamModel,
+		Store:  false,
+		Stream: true,
 	}
 
 	walk, err := translateMessages(req.Messages)
@@ -245,8 +253,20 @@ func Translate(req *aschema.MessagesRequest, dec router.Decision, model cschema.
 		return nil, Metadata{}, err
 	}
 	out.Input = walk.items
+	// How many leading input items stay the same as the conversation grows: the
+	// opening item, plus the system prompt when there is one.
+	stableItems := 1
+	if system != "" {
+		// A developer message at the start of the input, not the top-level
+		// instructions field, because only the former is cacheable from GPT-6.2 on
+		// (see cschema.ResponsesRequest).
+		item := cschema.MessageItem(cschema.RoleDeveloper, cschema.InputText(system))
+		out.Input = append([]cschema.InputItem{item}, out.Input...)
+		stableItems = 2
+	}
 	meta.OrphanedToolResults = walk.orphans
 	meta.DroppedImages = walk.droppedImages
+	meta.DroppedDocuments = walk.droppedDocuments
 	meta.SystemMessagesRemapped = walk.systemRemapped
 	meta.ReasoningReplayed = walk.reasoningReplayed
 	meta.ReasoningUnreplayable = walk.reasoningUnreplayable
@@ -309,7 +329,7 @@ func Translate(req *aschema.MessagesRequest, dec router.Decision, model cschema.
 	out.Reasoning, meta.Effort, meta.Summary = translateReasoning(dec, model, opts)
 
 	// The cache key is derived last, once the parts it names are all in place.
-	out.PromptCacheKey = promptCacheKey(out)
+	out.PromptCacheKey = promptCacheKey(out, stableItems)
 	meta.PromptCacheKey = out.PromptCacheKey
 
 	meta.DroppedParams = droppedParams(req)
@@ -318,13 +338,13 @@ func Translate(req *aschema.MessagesRequest, dec router.Decision, model cschema.
 	return out, meta, nil
 }
 
-// joinSystem renders the system field into the Responses "instructions" string:
-// a scalar string passes through verbatim; an array joins its text blocks with
+// joinSystem renders the system field into the text of the opening developer
+// message: a scalar string passes through verbatim; an array joins its text blocks with
 // a blank line between them. Non-text system blocks (rare) are dropped from
 // the joined string, but each drop is returned as a "system:<block_type>"
 // reason so the caller can record it in Metadata.DroppedSystemBlocks rather
 // than lose it silently.
-func joinSystem(system *aschema.Content) (instructions string, dropped []string) {
+func joinSystem(system *aschema.Content) (text string, dropped []string) {
 	if system.IsEmpty() {
 		return "", nil
 	}
@@ -362,10 +382,11 @@ func joinSystem(system *aschema.Content) (instructions string, dropped []string)
 // now reports on reasoning replay as well, and six positional results is a
 // signature nobody can read.
 type messagesResult struct {
-	items          []cschema.InputItem
-	orphans        []string
-	droppedImages  []string
-	systemRemapped int
+	items            []cschema.InputItem
+	orphans          []string
+	droppedImages    []string
+	droppedDocuments []string
+	systemRemapped   int
 	// reasoningReplayed counts thinking blocks that carried replayable encrypted
 	// reasoning and became reasoning input items. reasoningUnreplayable counts
 	// those that did not and were dropped — the two together are the prompt
@@ -376,7 +397,7 @@ type messagesResult struct {
 
 func translateMessages(messages []aschema.Message) (messagesResult, error) {
 	var items []cschema.InputItem
-	var orphans, droppedImages []string
+	var orphans, droppedImages, droppedDocuments []string
 	var systemRemapped, replayed, unreplayable int
 	seenCalls := map[string]bool{}
 
@@ -391,9 +412,8 @@ func translateMessages(messages []aschema.Message) (messagesResult, error) {
 			// The mid-conversation-system beta puts system-role messages inside
 			// messages[]. The Responses API refuses role "system" on an input
 			// item; developer is its positional equivalent, so the instruction
-			// keeps both its content and its place in the turn order. The
-			// top-level system field is unaffected — it still becomes
-			// instructions via joinSystem.
+			// keeps both its content and its place in the turn order. Translate
+			// puts the top-level system field ahead of all of these.
 			role = cschema.RoleDeveloper
 			remapped = true
 		}
@@ -439,6 +459,14 @@ func translateMessages(messages []aschema.Message) (messagesResult, error) {
 				}
 				pending = append(pending, cschema.InputImage(url))
 
+			case aschema.BlockDocument:
+				parts, drop, imgDropped := documentParts(blk)
+				if drop != "" {
+					droppedDocuments = append(droppedDocuments, drop)
+				}
+				droppedImages = append(droppedImages, imgDropped...)
+				pending = append(pending, parts...)
+
 			case aschema.BlockToolUse:
 				flush()
 				args, aerr := toolArguments(blk.Input)
@@ -453,27 +481,28 @@ func translateMessages(messages []aschema.Message) (messagesResult, error) {
 				if !seenCalls[blk.ToolUseID] {
 					orphans = append(orphans, blk.ToolUseID)
 				}
-				text, images, imgDropped, terr := flattenToolResult(blk.Content)
+				res, terr := flattenToolResult(blk.Content)
 				if terr != nil {
 					return messagesResult{}, terr
 				}
-				droppedImages = append(droppedImages, imgDropped...)
+				text := res.text
+				droppedImages = append(droppedImages, res.droppedImages...)
+				droppedDocuments = append(droppedDocuments, res.droppedDocuments...)
 				if blk.IsError {
 					// A Responses function_call_output has no is_error field, so
 					// the failure signal is preserved as an explicit text marker.
 					text = markToolError(text)
 				}
-				output := text
-				if len(images) > 0 {
-					output = withImagePlaceholder(text, len(images))
-				}
+				output := withAttachmentNote(text, res.images, "image")
+				output = withAttachmentNote(output, res.documents, "document")
 				items = append(items, cschema.FunctionCallOutput(blk.ToolUseID, output))
-				if len(images) > 0 {
-					// Images can't ride inside a function_call_output, so they
-					// follow as a user message referenced by the placeholder.
-					// See the LIMITATION note on this function's doc comment for
-					// the interleaving this produces across multiple results.
-					items = append(items, cschema.MessageItem(aschema.RoleUser, images...))
+				if len(res.attachments) > 0 {
+					// Images and documents can't ride inside a
+					// function_call_output, so they follow as a user message
+					// referenced by the note. See the LIMITATION note on this
+					// function's doc comment for the interleaving this produces
+					// across multiple results.
+					items = append(items, cschema.MessageItem(aschema.RoleUser, res.attachments...))
 				}
 
 			case aschema.BlockThinking, aschema.BlockRedactedThinking:
@@ -522,6 +551,7 @@ func translateMessages(messages []aschema.Message) (messagesResult, error) {
 		items:                 items,
 		orphans:               orphans,
 		droppedImages:         droppedImages,
+		droppedDocuments:      droppedDocuments,
 		systemRemapped:        systemRemapped,
 		reasoningReplayed:     replayed,
 		reasoningUnreplayable: unreplayable,
@@ -569,14 +599,27 @@ func toolArguments(input json.RawMessage) (string, error) {
 	return buf.String(), nil
 }
 
-// flattenToolResult reduces a tool_result's content into a single text string
-// plus any image parts it carried. A scalar-string content is its text; an
-// array concatenates text blocks (blank-line separated) and collects images.
-// dropped records a reason (see DroppedImageEmptyMediaType) for each image
-// that was dropped rather than emitted.
-func flattenToolResult(content *aschema.Content) (text string, images []cschema.ContentPart, dropped []string, err error) {
+// toolResult is a tool_result's content split into what a function_call_output
+// can hold (text) and the attachments that must follow it in a user message.
+type toolResult struct {
+	text string
+	// attachments holds the parts of images and documents in block order; images
+	// and documents count the blocks they came from.
+	attachments       []cschema.ContentPart
+	images, documents int
+	// droppedImages and droppedDocuments hold the reason for each block that was
+	// not sent (see DroppedImageEmptyMediaType and documentParts).
+	droppedImages, droppedDocuments []string
+}
+
+// flattenToolResult splits a tool_result's content. A scalar-string content is
+// its text; an array concatenates text blocks (blank-line separated) and
+// collects images and documents. A document that cannot be sent leaves its note
+// in the text.
+func flattenToolResult(content *aschema.Content) (toolResult, error) {
+	var res toolResult
 	if content.IsEmpty() {
-		return "", nil, nil, nil
+		return res, nil
 	}
 	var texts []string
 	for _, b := range content.Blocks {
@@ -586,18 +629,32 @@ func flattenToolResult(content *aschema.Content) (text string, images []cschema.
 		case aschema.BlockImage:
 			url, drop, ierr := imageURL(b.Source)
 			if ierr != nil {
-				return "", nil, nil, ierr
+				return res, ierr
 			}
 			if drop {
-				dropped = append(dropped, DroppedImageEmptyMediaType)
+				res.droppedImages = append(res.droppedImages, DroppedImageEmptyMediaType)
 				continue
 			}
-			images = append(images, cschema.InputImage(url))
+			res.attachments = append(res.attachments, cschema.InputImage(url))
+			res.images++
+		case aschema.BlockDocument:
+			parts, drop, imgDropped := documentParts(b)
+			res.droppedImages = append(res.droppedImages, imgDropped...)
+			if drop != "" {
+				res.droppedDocuments = append(res.droppedDocuments, drop)
+				for _, p := range parts {
+					texts = append(texts, p.Text)
+				}
+				continue
+			}
+			res.attachments = append(res.attachments, parts...)
+			res.documents++
 		default:
 			// Other block types in a tool_result are ignored.
 		}
 	}
-	return strings.Join(texts, "\n\n"), images, dropped, nil
+	res.text = strings.Join(texts, "\n\n")
+	return res, nil
 }
 
 // ToolErrorMarker prefixes the flattened text of a tool_result whose is_error
@@ -613,11 +670,14 @@ func markToolError(text string) string {
 	return ToolErrorMarker + "\n\n" + text
 }
 
-// withImagePlaceholder appends a note to a tool result's text saying its images
-// follow in the next message, so the flattened output doesn't silently lose the
-// fact that images were present.
-func withImagePlaceholder(text string, n int) string {
-	note := fmt.Sprintf("[%d image(s) provided in the following user message]", n)
+// withAttachmentNote appends a note to a tool result's text saying its n images
+// or documents follow in the next message, so the flattened output doesn't
+// silently lose the fact that they were present. With none, text is unchanged.
+func withAttachmentNote(text string, n int, kind string) string {
+	if n == 0 {
+		return text
+	}
+	note := fmt.Sprintf("[%d %s(s) provided in the following user message]", n, kind)
 	if text == "" {
 		return note
 	}
@@ -740,8 +800,29 @@ func chooseEffort(dec router.Decision, model cschema.CatalogModel, opts Options)
 // (e.g. a config or header typo like "hgh") that the model does not support
 // verbatim ranks below the floor, so it clamps DOWN rather than escalating to
 // the model's max. Returns the applied level and whether clamping changed it.
+//
+// Ultra is never sent: it is a Codex setting (maximum effort plus delegation to
+// sub-agents), not a backend level. As in the Codex CLI, it becomes the model's
+// multi_agent_reasoning_effort when that names another supported level, and
+// otherwise the highest real level, max where the model has it. With no catalog
+// data it becomes max.
 func clampEffort(requested effort.Level, model cschema.CatalogModel) (applied effort.Level, clamped bool) {
-	return effort.Clamp(requested, model.SupportedEfforts())
+	// Without ultra in the list, no request can be clamped to it either.
+	supported := slices.DeleteFunc(model.SupportedEfforts(), func(s string) bool { return s == string(effort.Ultra) })
+	if requested == effort.Ultra {
+		if m := model.MultiAgentReasoningEffort; slices.Contains(supported, m) {
+			return effort.Level(m), true
+		}
+		applied, _ = effort.Clamp(effort.Max, supported)
+		return applied, true
+	}
+	applied, clamped = effort.Clamp(requested, supported)
+	if applied == cschema.EffortPersistent {
+		// Never sent, and the model lists no level to clamp it to: leave the
+		// effort to the backend's default.
+		return "", true
+	}
+	return applied, clamped
 }
 
 // droppedParams lists the Anthropic sampling/limit params present in req that
@@ -778,24 +859,21 @@ func droppedParams(req *aschema.MessagesRequest) []string {
 // a fleet of subagents can put many conversations through one backend at once.
 //
 // It hashes exactly the part of a request that does NOT change as the
-// conversation grows: the model, the instructions, the tool declarations, and
-// the opening input item. Hashing anything later would mint a new key on every
-// turn, which is worse than sending no key at all — each turn would claim a
-// prefix nothing had cached under that name.
+// conversation grows: the model, the system prompt, the tool declarations, and
+// the opening conversation item. The system prompt and that item are the first
+// stableItems of the input. Hashing anything later would mint a new key on
+// every turn, which is worse than sending no key at all — each turn would claim
+// a prefix nothing had cached under that name.
 //
 // A conversation whose opening item is rewritten (by the client compacting its
 // history, say) earns a new key. That is correct rather than unfortunate: the
 // prefix genuinely changed, so the old cache entry could not have matched it.
-func promptCacheKey(r *cschema.ResponsesRequest) string {
+func promptCacheKey(r *cschema.ResponsesRequest, stableItems int) string {
 	prefix := struct {
-		Model        string             `json:"model"`
-		Instructions string             `json:"instructions"`
-		Tools        []cschema.Tool     `json:"tools"`
-		First        *cschema.InputItem `json:"first,omitempty"`
-	}{Model: r.Model, Instructions: r.Instructions, Tools: r.Tools}
-	if len(r.Input) > 0 {
-		prefix.First = &r.Input[0]
-	}
+		Model   string              `json:"model"`
+		Tools   []cschema.Tool      `json:"tools"`
+		Opening []cschema.InputItem `json:"opening"`
+	}{Model: r.Model, Tools: r.Tools, Opening: r.Input[:min(stableItems, len(r.Input))]}
 	// Marshalling rather than concatenating keeps the fields unambiguously
 	// separated: no run of tool schemas can be rearranged into the same bytes as
 	// a different run.

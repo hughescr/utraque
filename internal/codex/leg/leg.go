@@ -649,6 +649,9 @@ func logTranslation(ctx context.Context, log *slog.Logger, rq *router.Request, m
 	if len(meta.DroppedImages) > 0 {
 		attrs = append(attrs, slog.Int("dropped_images", len(meta.DroppedImages)))
 	}
+	if len(meta.DroppedDocuments) > 0 {
+		attrs = append(attrs, slog.Any("dropped_documents", meta.DroppedDocuments))
+	}
 	if len(meta.InlineToolsHoisted) > 0 {
 		attrs = append(attrs, slog.Any("inline_tools_hoisted", meta.InlineToolsHoisted))
 	}

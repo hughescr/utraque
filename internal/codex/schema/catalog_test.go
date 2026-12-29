@@ -29,9 +29,11 @@ const sampleCache = `{
         {"effort": "medium", "description": "Balanced."},
         {"effort": "high", "description": "Deep."},
         {"effort": "max", "description": "Deeper."},
-        {"effort": "ultra", "description": "Deepest."}
+        {"effort": "ultra", "description": "Deepest."},
+        {"effort": "persistent", "description": "Long-running."}
       ],
-      "priority": 10
+      "multi_agent_reasoning_effort": "max",
+      "priority": 1
     },
     {
       "slug": "gpt-5.3-codex-spark",
@@ -43,7 +45,7 @@ const sampleCache = `{
         {"effort": "medium"},
         {"effort": "high"}
       ],
-      "priority": 3
+      "priority": 2
     }
   ]
 }`
@@ -78,8 +80,11 @@ func TestCacheUnmarshal(t *testing.T) {
 	if sol.DefaultReasoningLevel != "low" {
 		t.Errorf("sol DefaultReasoningLevel = %q, want low", sol.DefaultReasoningLevel)
 	}
-	if sol.Priority != 10 {
-		t.Errorf("sol Priority = %d, want 10", sol.Priority)
+	if sol.Priority != 1 {
+		t.Errorf("sol Priority = %d, want 1", sol.Priority)
+	}
+	if sol.MultiAgentReasoningEffort != "max" {
+		t.Errorf("sol MultiAgentReasoningEffort = %q, want max", sol.MultiAgentReasoningEffort)
 	}
 
 	// supported_reasoning_levels must decode as objects with an Effort field.
@@ -92,6 +97,9 @@ func TestCacheUnmarshal(t *testing.T) {
 	if !sol.SupportsEffort("ultra") || sol.SupportsEffort("xhigh") || sol.SupportsEffort("") {
 		t.Errorf("sol SupportsEffort mismatch: ultra=%v xhigh=%v empty=%v",
 			sol.SupportsEffort("ultra"), sol.SupportsEffort("xhigh"), sol.SupportsEffort(""))
+	}
+	if sol.SupportsEffort("persistent") {
+		t.Error("persistent is a Codex run setting, not a supported effort")
 	}
 }
 

@@ -19,16 +19,26 @@ import (
 // entry. Phase 3's internal/codex/catalog will supply these; router itself
 // never fetches anything — LoadCatalog is the seam.
 //
-// Priority is the catalog's own ordering hint for the model. It only ever
-// matters as the tiebreaker in the bare-alias collision rule: when two slugs
-// carry the same codename *and* the same version, the higher Priority wins
-// the rolling bare name. When versions differ, the newer version wins outright
-// and Priority is irrelevant. A zero Priority (the default) is fine — it just
-// means "no preference", and equal-version/equal-priority ties fall to the
-// deterministic slug order LoadCatalog already imposes.
+// Priority is the catalog's own ordering hint for the model, 1 being the
+// foremost (see PriorityBefore). Here it only matters as the tiebreaker in the
+// bare-alias collision rule: when two slugs carry the same codename *and* the
+// same version, the foremost Priority wins the rolling bare name. When versions
+// differ, the newer version wins outright and Priority is irrelevant.
+// Equal-version/equal-priority ties fall to the deterministic slug order
+// LoadCatalog already imposes.
 type CatalogEntry struct {
 	Slug     string
 	Priority int
+}
+
+// PriorityBefore reports whether catalog priority a ranks ahead of b. The Codex
+// catalog numbers its models from 1, the best, upward. Zero is what a model
+// with no priority decodes to, so it ranks after every numbered one.
+func PriorityBefore(a, b int) bool {
+	if a == 0 || b == 0 {
+		return a != 0 && b == 0
+	}
+	return a < b
 }
 
 // slugOverride pins the parse result for a slug the grammar can't be
@@ -154,6 +164,7 @@ func NewRegistry() *Registry {
 // recorded from models_cache.json. Phase 3 replaces this *source*, not the
 // tiering logic, by calling LoadCatalog with live entries instead.
 var staticSlugs = []string{
+	"gpt-6.3-astra",
 	"gpt-6.2-sol",
 	"gpt-6.2-astra",
 	"gpt-6.1-terra",
@@ -274,7 +285,7 @@ func (r *Registry) LoadCatalog(entries []CatalogEntry) {
 
 // bareOutranks reports whether candidate should take the bare alias from the
 // incumbent: a newer version wins outright; an equal version defers to the
-// higher priority. Equal on both keeps the incumbent (LoadCatalog's stable
+// foremost priority (PriorityBefore). Equal on both keeps the incumbent (LoadCatalog's stable
 // slug sort makes that deterministic).
 func bareOutranks(candidate, incumbent bareHold) bool {
 	switch versionCmp(candidate.version, incumbent.version) {
@@ -283,7 +294,7 @@ func bareOutranks(candidate, incumbent bareHold) bool {
 	case -1:
 		return false
 	default:
-		return candidate.priority > incumbent.priority
+		return PriorityBefore(candidate.priority, incumbent.priority)
 	}
 }
 

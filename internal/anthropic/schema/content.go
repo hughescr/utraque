@@ -306,6 +306,8 @@ type Source struct {
 	MediaType string `json:"media_type,omitempty"`
 	Data      string `json:"data,omitempty"`
 	URL       string `json:"url,omitempty"`
+	// Content is the payload of a document source of type "content".
+	Content *Content `json:"content,omitempty"`
 }
 
 // ContentBlock is the flat, tagged form of every Anthropic content block.
@@ -320,6 +322,10 @@ type ContentBlock struct {
 	Data      string `json:"data,omitempty"`
 
 	Source *Source `json:"source,omitempty"`
+
+	// Title and Context describe a document block to the model.
+	Title   string `json:"title,omitempty"`
+	Context string `json:"context,omitempty"`
 
 	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name,omitempty"`

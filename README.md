@@ -345,8 +345,8 @@ not overlap.
 The Codex catalog gives each model two numbers. `context_window` is only the
 default point at which the Codex CLI compacts a conversation: 500,000 for
 `gpt-6.2-sol`, `gpt-6.1-sol` and `gpt-6.1-terra`, and 272,000 for
-`gpt-6.2-astra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`,
-`gpt-5.6-terra` and `gpt-5.6-luna`. `max_context_window` is the ceiling a
+`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`
+and `gpt-5.6-luna`. `max_context_window` is the ceiling a
 Codex CLI user may raise that point to, and it is 872,000 for every listed
 model. Neither value is sent to the backend: the window is a client-side
 decision about when to compact. OpenAI's API pages list 1,050,000 tokens for
@@ -363,8 +363,8 @@ GPT route. Leave it unset if you only use Claude models.
 
 On OpenAI's API, a request with more than 272,000 input tokens is priced at 2x
 the input and cached-input rates and 1.5x the output rate for the whole
-request. The model pages for GPT-6.2 Astra, GPT-6 Astra and GPT-6.1 Terra
-state this. OpenAI does not document how that maps onto subscription
+request. The model pages for GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Astra and
+GPT-6.1 Terra state this. OpenAI does not document how that maps onto subscription
 allowance, so assume a session above 272,000 tokens draws the allowance down
 faster, most noticeably on Astra. A user who prefers to stay under that
 threshold can set `272000` instead and accept earlier compaction.
@@ -464,7 +464,12 @@ On the Codex leg the chosen level is clamped to what the model's live catalog
 lists: a level the model lacks drops to the nearest one below it (`max` on a
 model that tops out at `xhigh` is sent as `xhigh`), or rises to the lowest one if
 the request sits below all of them. If the catalog is unreachable the level is
-sent as asked. On the DeepSeek leg the endpoint takes only `low`, `high` and
+sent as asked. `ultra` is a Codex setting (maximum effort plus delegation to
+sub-agents), not a level the backend takes, so utraque resolves it as the Codex
+CLI does: to the model's `multi_agent_reasoning_effort` (`xhigh` on the models
+that set one), otherwise to `max` or the highest level below it. The catalog's
+`persistent` level, meant for runs of up to 24 hours, is not offered. On the
+DeepSeek leg the endpoint takes only `low`, `high` and
 `max` in `output_config.effort`
 ([thinking mode](https://api-docs.deepseek.com/guides/thinking_mode)), and
 utraque applies DeepSeek's documented folding itself: `low` runs `low`;
@@ -1000,7 +1005,12 @@ against 28.7M cached, and the rate is `cached / (input + cached)` — the same
 11.7%.) The tell was a `cache_read_input_tokens` pinned at exactly the same
 number, turn after turn, while the prompt climbed from 56k to 113k.
 
-Three things keep the prefix matching.
+Four things keep the prefix matching.
+
+**The system prompt goes first.** It is sent as a developer message at the start
+of the input, not in the top-level `instructions` field. From GPT-6.2 on, OpenAI
+[places `instructions` after the input](https://developers.openai.com/api/docs/guides/prompt-caching)
+and bills them uncached on every request. The Codex CLI does the same.
 
 **Reasoning replay.** Every request asks for
 `include: ["reasoning.encrypted_content"]`. Under `store:false` — which utraque
@@ -1023,7 +1033,7 @@ its cached prefix by hashing the prompt's opening tokens, and spills elsewhere
 when one prefix draws too much concurrent traffic — which is what a fleet of
 subagents looks like. The key makes that routing explicit. It hashes exactly the
 part of a request that does not change as a conversation grows: the model, the
-instructions, the tool declarations, and the opening input item.
+system prompt, the tool declarations, and the opening conversation item.
 
 **The client's billing header is dropped.** Claude Code prepends a system block
 carrying its own billing metadata for Anthropic, including a `cch` value that
@@ -1034,6 +1044,15 @@ Anthropic's billing system and means nothing to the Codex backend, so the Codex
 leg drops it and records `system:billing-header` as a drop. The Anthropic leg is
 untouched: that is a byte-for-byte passthrough and the header reaches Anthropic
 exactly as Claude Code wrote it.
+
+**Documents.** A PDF, inline or by URL, goes to the Codex backend as an
+`input_file`; a text or content document goes as the text and images it holds.
+One found inside a tool result follows that result in a user message, as images
+do. A document the backend cannot be given (an Anthropic Files API id, for
+example) is replaced by a `[document not delivered: <reason>]` note, so the
+model can say that it did not see it. An image inside a document that cannot be
+sent leaves an `[image not delivered]` note, and the rest of the document is
+still sent.
 
 **Serial tool calls.** The Codex leg sends `parallel_tool_calls:false` when a
 request contains any tool in its built-in mutating-tools set or when the client
@@ -1050,6 +1069,7 @@ release and will then be removed. The record also carries `upstream_model`,
 `reasoning_unreplayable`, `dropped_params` (the Anthropic parameter names the
 backend ignores) and `dropped_system_blocks` (the `system:*` markers; the two
 were one `dropped` list), `orphaned_tool_results`, `dropped_images`,
+`dropped_documents` (why each undelivered document was not sent),
 `rewritten_patterns`, and `dropped_patterns`.
 
 **`session_id`.** Derived from the same hash, so the header and the body always
@@ -1076,8 +1096,8 @@ cache reads and output vanish from the report. (The previous chars/4 estimate
 did exactly this on short-answer turns.) So the seed is counted to stay at or
 below what the backend bills:
 
-- **Only text that actually goes upstream is counted** — the instructions,
-  each message part, each function call's name and arguments, each function
+- **Only text that actually goes upstream is counted** — each message part
+  (the system prompt is the first), each function call's name and arguments, each function
   result, each tool's name, description and the prose inside its parameter
   schema (property names, descriptions, enum values, types; never the JSON
   punctuation or schema keywords, which the backend does not show the model).
@@ -1090,7 +1110,7 @@ below what the backend bills:
   markers, tool namespace syntax, a hidden preamble — and guessing at them
   could only push the count over.
 - **Opaque blobs are skipped.** Encrypted reasoning items, image data URLs,
-  anything base64: tokenizing ciphertext would overshoot wildly, and the
+  PDFs, anything base64: tokenizing ciphertext would overshoot wildly, and the
   backend counts the real content utraque cannot see.
 
 **The consequence.** The count is knowingly low, and in one case low by a lot:

@@ -12,8 +12,8 @@ import (
 // registry's raw tier).
 //
 // Priority is carried through because it is the tiebreaker in the registry's
-// bare-alias collision rule: same codename, same version -> higher priority
-// wins the rolling bare name.
+// bare-alias collision rule: same codename, same version -> the foremost
+// priority wins the rolling bare name (router.PriorityBefore).
 func ListedEntries(models []cschema.CatalogModel) []router.CatalogEntry {
 	out := make([]router.CatalogEntry, 0, len(models))
 	for _, m := range models {

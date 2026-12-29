@@ -8,7 +8,10 @@
 // a later phase.
 package cschema
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // Visibility values the catalog uses to say whether a model should be offered
 // to users. Only VisibilityList models are surfaced by default; everything else
@@ -38,8 +41,17 @@ type CatalogModel struct {
 	DefaultReasoningLevel    string           `json:"default_reasoning_level,omitempty"`
 	DefaultReasoningSummary  string           `json:"default_reasoning_summary,omitempty"`
 	SupportedReasoningLevels []ReasoningLevel `json:"supported_reasoning_levels,omitempty"`
-	Priority                 int              `json:"priority,omitempty"`
+	// MultiAgentReasoningEffort is the effort Codex really sends when the user
+	// selects "ultra", which is a Codex setting and not a backend effort level.
+	MultiAgentReasoningEffort string `json:"multi_agent_reasoning_effort,omitempty"`
+	// Priority orders the catalog: 1 is the foremost model, 0 means none given.
+	Priority int `json:"priority,omitempty"`
 }
+
+// EffortPersistent is listed among a model's reasoning levels but is not one:
+// it is Codex's setting for runs of up to 24 hours, which needs its own request
+// shape. utraque does not offer it.
+const EffortPersistent = "persistent"
 
 // Listed reports whether the model should be advertised by default. A model is
 // listed only when its visibility is exactly VisibilityList; an empty or
@@ -49,14 +61,14 @@ func (m CatalogModel) Listed() bool { return m.Visibility == VisibilityList }
 
 // SupportedEfforts returns the effort levels this model accepts, in catalog
 // order. It flattens the object array into the effort strings callers clamp
-// against.
+// against, leaving out "persistent" (see EffortPersistent).
 func (m CatalogModel) SupportedEfforts() []string {
 	if len(m.SupportedReasoningLevels) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(m.SupportedReasoningLevels))
 	for _, l := range m.SupportedReasoningLevels {
-		if l.Effort != "" {
+		if l.Effort != "" && l.Effort != EffortPersistent {
 			out = append(out, l.Effort)
 		}
 	}
@@ -67,15 +79,7 @@ func (m CatalogModel) SupportedEfforts() []string {
 // reasoning efforts. An empty level, or a model that declares no levels,
 // reports false.
 func (m CatalogModel) SupportsEffort(level string) bool {
-	if level == "" {
-		return false
-	}
-	for _, l := range m.SupportedReasoningLevels {
-		if l.Effort == level {
-			return true
-		}
-	}
-	return false
+	return level != "" && slices.Contains(m.SupportedEfforts(), level)
 }
 
 // ModelsResponse is the body of GET {base}/models: a single "models" array.
@@ -86,10 +90,18 @@ type ModelsResponse struct {
 	Models []CatalogModel `json:"models"`
 }
 
+// CacheRevision identifies the set of CatalogModel fields a cache file holds.
+// Raise it when CatalogModel gains a field: a file written before then lacks the
+// field, and revalidating it by ETag would keep it that way until the catalog
+// next changed upstream.
+const CacheRevision = 1
+
 // Cache is the on-disk catalog shape: the model list plus the metadata needed
 // to revalidate it for one login and endpoint. Readers of the original shape
 // ignore the additional fields; scoped readers never trust an unscoped file.
 type Cache struct {
+	// Revision is the CacheRevision of the build that wrote the file.
+	Revision      int            `json:"revision,omitempty"`
 	AccountScope  string         `json:"account_scope"`
 	Endpoint      string         `json:"endpoint"`
 	ClientVersion string         `json:"client_version,omitempty"`

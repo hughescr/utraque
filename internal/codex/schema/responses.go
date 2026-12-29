@@ -31,6 +31,7 @@ const (
 const (
 	PartInputText  = "input_text"
 	PartInputImage = "input_image"
+	PartInputFile  = "input_file"
 	PartOutputText = "output_text"
 )
 
@@ -55,11 +56,15 @@ const IncludeReasoningEncryptedContent = "reasoning.encrypted_content"
 
 // ContentPart is one element of a message item's content array. Only the field
 // belonging to the part Type is populated: Text for input_text/output_text,
-// ImageURL for input_image.
+// ImageURL for input_image, and for input_file either Filename with FileData (a
+// data URL) or FileURL.
 type ContentPart struct {
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
 	ImageURL string `json:"image_url,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	FileData string `json:"file_data,omitempty"`
+	FileURL  string `json:"file_url,omitempty"`
 }
 
 // InputText builds an input_text part (user-authored text).
@@ -78,6 +83,16 @@ func OutputText(text string) ContentPart {
 // remote URL).
 func InputImage(url string) ContentPart {
 	return ContentPart{Type: PartInputImage, ImageURL: url}
+}
+
+// InputFile builds an input_file part carrying the file inline as a data URL.
+func InputFile(filename, dataURL string) ContentPart {
+	return ContentPart{Type: PartInputFile, Filename: filename, FileData: dataURL}
+}
+
+// InputFileURL builds an input_file part the backend fetches itself.
+func InputFileURL(url string) ContentPart {
+	return ContentPart{Type: PartInputFile, FileURL: url}
 }
 
 // InputItem is one element of a Responses request's input[] array, in the flat
@@ -231,9 +246,13 @@ type Reasoning struct {
 // ResponsesRequest is POST {base}/responses. Field order is fixed for stable
 // golden output. Store and Stream are non-pointer bools that always serialise:
 // utraque always sends store:false, stream:true.
+//
+// The API's top-level instructions field is absent on purpose. From GPT-6.2 on
+// the backend renders it after the input, where it is never cached; a system
+// prompt travels as a developer message at the start of Input instead
+// (https://developers.openai.com/api/docs/guides/prompt-caching).
 type ResponsesRequest struct {
 	Model             string      `json:"model"`
-	Instructions      string      `json:"instructions,omitempty"`
 	Input             []InputItem `json:"input"`
 	Tools             []Tool      `json:"tools,omitempty"`
 	ToolChoice        *ToolChoice `json:"tool_choice,omitempty"`

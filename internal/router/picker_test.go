@@ -10,8 +10,8 @@ import (
 func TestAliasListCoversEveryTier(t *testing.T) {
 	reg := router.NewRegistry()
 	reg.LoadCatalog([]router.CatalogEntry{
-		{Slug: "gpt-5.6-sol", Priority: 10},
-		{Slug: "gpt-5.5", Priority: 5},
+		{Slug: "gpt-5.6-sol", Priority: 1},
+		{Slug: "gpt-5.5", Priority: 2},
 	})
 
 	got := reg.AliasList()

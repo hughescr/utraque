@@ -1,7 +1,16 @@
 {
   "model": "gpt-5.6-sol",
-  "instructions": "Sys",
   "input": [
+    {
+      "type": "message",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Sys"
+        }
+      ]
+    },
     {
       "type": "message",
       "role": "user",
@@ -31,7 +40,7 @@
   "include": [
     "reasoning.encrypted_content"
   ],
-  "prompt_cache_key": "utq-6fbedd85cdffaf22e9711f42ff21a88e",
+  "prompt_cache_key": "utq-9e91806ef9e6d1f2c86698f44b8d2a13",
   "store": false,
   "stream": true
 }

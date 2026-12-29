@@ -39,7 +39,7 @@
   "include": [
     "reasoning.encrypted_content"
   ],
-  "prompt_cache_key": "utq-234f241a001b2a0a36566adb9a176fed",
+  "prompt_cache_key": "utq-98024dda73b40ede7bdac0796e517540",
   "store": false,
   "stream": true
 }

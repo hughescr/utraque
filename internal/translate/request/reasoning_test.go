@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -144,6 +145,25 @@ func TestPromptCacheKeyIsStableAsTheConversationGrows(t *testing.T) {
 	if changed == first {
 		t.Error("a different opening turn produced the same cache key")
 	}
+
+	changedSystem := keyFor(t, &aschema.MessagesRequest{
+		Model:    "sol-high",
+		System:   contentOf(aschema.TextBlock("Always answer tersely.")),
+		Messages: base,
+	}, "gpt-5.6-sol")
+	if changedSystem == first {
+		t.Error("a different system prompt produced the same cache key")
+	}
+
+	changedTools := keyFor(t, &aschema.MessagesRequest{
+		Model:    "sol-high",
+		System:   sys,
+		Messages: base,
+		Tools:    []aschema.Tool{{Name: "Read", Description: "Read a file."}},
+	}, "gpt-5.6-sol")
+	if changedTools == first {
+		t.Error("a different tool set produced the same cache key")
+	}
 }
 
 // A thinking block utraque did not mint, or one of ours with nothing in it, is
@@ -256,14 +276,11 @@ func TestBillingHeaderDoesNotMoveTheCacheKey(t *testing.T) {
 	if first.PromptCacheKey != second.PromptCacheKey {
 		t.Errorf("the billing header moved the cache key: %q then %q", first.PromptCacheKey, second.PromptCacheKey)
 	}
-	if first.Instructions != second.Instructions {
-		t.Errorf("the billing header changed the instructions:\n%q\n%q", first.Instructions, second.Instructions)
-	}
-	if strings.Contains(first.Instructions, "x-anthropic-billing-header") {
-		t.Errorf("billing metadata reached the Codex backend as instructions: %q", first.Instructions)
-	}
-	if first.Instructions != "You are a helpful assistant." {
-		t.Errorf("instructions = %q, want the real system prompt with the header removed", first.Instructions)
+	wantSystem := cschema.MessageItem(cschema.RoleDeveloper, cschema.InputText("You are a helpful assistant."))
+	for _, out := range []*cschema.ResponsesRequest{first, second} {
+		if len(out.Input) == 0 || !reflect.DeepEqual(out.Input[0], wantSystem) {
+			t.Errorf("input = %+v, want opening developer message %+v without the billing header", out.Input, wantSystem)
+		}
 	}
 	if !slicesContains(meta.DroppedSystemBlocks, request.DroppedBillingHeader) {
 		t.Errorf("the drop was not recorded: DroppedSystemBlocks = %v", meta.DroppedSystemBlocks)

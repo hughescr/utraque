@@ -196,9 +196,35 @@ func TestEffortMatrix(t *testing.T) {
 		// Clamp DOWN: ultra requested on a model topping out at xhigh.
 		{"clamp_down_to_xhigh", suffix(effort.Ultra), gpt55Model(), request.Options{},
 			effort.XHigh, router.EffortSourceSuffix, true},
-		// Clamp DOWN: ultra requested on luna (tops out at max).
-		{"clamp_down_to_max", suffix(effort.Ultra), lunaModel(), request.Options{},
+		// Without a usable catalog mapping, ultra becomes max when supported.
+		{"ultra_defaults_to_max", suffix(effort.Ultra), lunaModel(), request.Options{},
 			effort.Max, router.EffortSourceSuffix, true},
+		{"ultra_uses_supported_multi_agent_effort", suffix(effort.Ultra),
+			cschema.CatalogModel{MultiAgentReasoningEffort: "xhigh", SupportedReasoningLevels: levels(effort.XHigh, effort.Max)},
+			request.Options{}, effort.XHigh, router.EffortSourceSuffix, true},
+		{"ultra_ignores_unsupported_multi_agent_effort", suffix(effort.Ultra),
+			cschema.CatalogModel{MultiAgentReasoningEffort: "xhigh", SupportedReasoningLevels: levels(effort.High, effort.Max)},
+			request.Options{}, effort.Max, router.EffortSourceSuffix, true},
+		{"ultra_ignores_self_mapping", suffix(effort.Ultra),
+			cschema.CatalogModel{MultiAgentReasoningEffort: "ultra", SupportedReasoningLevels: levels(effort.Ultra, effort.High, effort.XHigh)},
+			request.Options{}, effort.XHigh, router.EffortSourceSuffix, true},
+		{"ultra_ignores_persistent_mapping", suffix(effort.Ultra),
+			cschema.CatalogModel{MultiAgentReasoningEffort: "persistent", SupportedReasoningLevels: levels(effort.XHigh, effort.Max, "persistent")},
+			request.Options{}, effort.Max, router.EffortSourceSuffix, true},
+		{"persistent_from_config", none,
+			cschema.CatalogModel{SupportedReasoningLevels: levels(effort.Low, effort.High, "persistent")},
+			request.Options{ConfigEffort: "persistent"}, effort.Low, router.EffortSourceConfig, true},
+		{"persistent_without_catalog", none, cschema.CatalogModel{},
+			request.Options{ConfigEffort: "persistent"}, "", router.EffortSourceConfig, true},
+		{"persistent_default_without_known_level", none,
+			cschema.CatalogModel{DefaultReasoningLevel: "persistent", SupportedReasoningLevels: levels("minimal", "persistent")},
+			request.Options{}, "", router.EffortSourceCatalog, true},
+		{"never_clamped_up_to_ultra", suffix(effort.Low),
+			cschema.CatalogModel{SupportedReasoningLevels: levels(effort.Ultra)},
+			request.Options{}, effort.Low, router.EffortSourceSuffix, false},
+		{"persistent_from_beta", none,
+			cschema.CatalogModel{SupportedReasoningLevels: levels(effort.Low, effort.High, "persistent")},
+			request.Options{BetaEffort: "persistent"}, effort.Low, router.EffortSourceBeta, true},
 		// No clamp: max is supported by sol.
 		{"no_clamp_supported", suffix(effort.Max), solModel(), request.Options{},
 			effort.Max, router.EffortSourceSuffix, false},
@@ -208,10 +234,13 @@ func TestEffortMatrix(t *testing.T) {
 				SupportedReasoningLevels: levels(effort.Medium, effort.High)},
 			request.Options{},
 			effort.Medium, router.EffortSourceSuffix, true},
-		// No catalog levels: request passes through unclamped.
-		{"no_catalog_levels", suffix(effort.Ultra),
+		// No catalog levels: ordinary efforts pass through; ultra becomes max.
+		{"no_catalog_levels", suffix(effort.High),
 			cschema.CatalogModel{}, request.Options{},
-			effort.Ultra, router.EffortSourceSuffix, false},
+			effort.High, router.EffortSourceSuffix, false},
+		{"ultra_without_catalog_levels", suffix(effort.Ultra),
+			cschema.CatalogModel{}, request.Options{},
+			effort.Max, router.EffortSourceSuffix, true},
 	}
 
 	req := &aschema.MessagesRequest{
@@ -233,7 +262,14 @@ func TestEffortMatrix(t *testing.T) {
 			if meta.Effort.Clamped != tc.wantClamped {
 				t.Errorf("clamped = %v, want %v", meta.Effort.Clamped, tc.wantClamped)
 			}
-			// The applied effort must also reach the wire reasoning block.
+			// The applied effort must also reach the wire reasoning block, which is
+			// left out when there is nothing to put in it.
+			if tc.wantApplied == "" {
+				if out.Reasoning != nil {
+					t.Errorf("reasoning = %+v, want none", out.Reasoning)
+				}
+				return
+			}
 			if out.Reasoning == nil {
 				t.Fatalf("reasoning block is nil")
 			}
@@ -363,9 +399,8 @@ func TestParallelDisable(t *testing.T) {
 
 // TestParallelDisableBoth confirms that a mutating tool beside the client's
 // disable_parallel_tool_use flag is recorded as ParallelDisableBoth, with the
-// trigger names kept, and that the wire document is exactly what a single
-// reason produced before the reason was recorded (the literal below was
-// generated before ParallelDisableReason existed).
+// trigger names kept, and that recording both reasons doesn't change the wire
+// document that a single reason would produce.
 func TestParallelDisableBoth(t *testing.T) {
 	req := &aschema.MessagesRequest{
 		Model: "m", MaxTokens: 10,
@@ -387,7 +422,7 @@ func TestParallelDisableBoth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	const want = `{"model":"gpt-5.6-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"function","name":"Read","strict":false},{"type":"function","name":"Bash","strict":false}],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"low"},"include":["reasoning.encrypted_content"],"prompt_cache_key":"utq-53b96ceafe1c4c081b166a70dd344c37","store":false,"stream":true}`
+	const want = `{"model":"gpt-5.6-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"function","name":"Read","strict":false},{"type":"function","name":"Bash","strict":false}],"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"effort":"low"},"include":["reasoning.encrypted_content"],"prompt_cache_key":"utq-87c080609097eb148c637e538deef49c","store":false,"stream":true}`
 	if string(got) != want {
 		t.Errorf("wire document changed:\n got %s\nwant %s", got, want)
 	}
@@ -672,7 +707,7 @@ func TestDroppedImageEmptyMediaType(t *testing.T) {
 }
 
 // TestSystemNonTextBlockDropped confirms a non-text system block is dropped
-// from the joined instructions but recorded in Metadata.DroppedSystemBlocks so
+// from the joined system prompt but recorded in Metadata.DroppedSystemBlocks so
 // the loss is observable to a later logging layer.
 func TestSystemNonTextBlockDropped(t *testing.T) {
 	raw := readFixture(t, "system_non_text_block")
@@ -684,8 +719,9 @@ func TestSystemNonTextBlockDropped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
-	if out.Instructions != "Be helpful." {
-		t.Errorf("instructions = %q, want %q", out.Instructions, "Be helpful.")
+	wantSystem := cschema.MessageItem(cschema.RoleDeveloper, cschema.InputText("Be helpful."))
+	if len(out.Input) == 0 || !reflect.DeepEqual(out.Input[0], wantSystem) {
+		t.Errorf("input = %+v, want opening developer message %+v", out.Input, wantSystem)
 	}
 	found := false
 	for _, d := range meta.DroppedSystemBlocks {
@@ -711,7 +747,7 @@ func readFixture(t *testing.T, name string) []byte {
 // Claude Code places role "system" messages inside messages[], and the ChatGPT
 // Codex backend rejects that role on an input item outright ("System messages
 // are not allowed"). They must be emitted as developer items, keeping their
-// position, while the top-level system field still becomes instructions.
+// position after the opening developer message from the top-level system field.
 func TestMidConversationSystemRemapped(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(requestsDir, "mid_conversation_system"+fixtures.RequestInputSuffix))
 	if err != nil {
@@ -738,7 +774,7 @@ func TestMidConversationSystemRemapped(t *testing.T) {
 	for _, item := range out.Input {
 		gotRoles = append(gotRoles, item.Role)
 	}
-	wantRoles := []string{"user", "developer", "assistant", "developer", "user"}
+	wantRoles := []string{"developer", "user", "developer", "assistant", "developer", "user"}
 	if len(gotRoles) != len(wantRoles) {
 		t.Fatalf("roles = %v, want %v", gotRoles, wantRoles)
 	}
@@ -752,10 +788,24 @@ func TestMidConversationSystemRemapped(t *testing.T) {
 		t.Errorf("SystemMessagesRemapped = %d, want 2", meta.SystemMessagesRemapped)
 	}
 
-	// The top-level system field must still travel as instructions, not as an
-	// input item, and must not be disturbed by the remapping above.
-	if !strings.Contains(out.Instructions, "official CLI for Claude") ||
-		!strings.Contains(out.Instructions, "Platform: darwin") {
-		t.Errorf("instructions lost top-level system content: %q", out.Instructions)
+	// The top-level system field must not be disturbed by the remapping above.
+	opening := out.Input[0]
+	if opening.Type != cschema.ItemMessage || len(opening.Content) != 1 || opening.Content[0].Type != cschema.PartInputText {
+		t.Fatalf("opening item = %+v, want a message with one input_text part", opening)
+	}
+	if text := opening.Content[0].Text; !strings.Contains(text, "official CLI for Claude") ||
+		!strings.Contains(text, "Platform: darwin") {
+		t.Errorf("opening item lost top-level system content: %q", text)
+	}
+}
+
+func TestNoOpeningDeveloperMessageWithoutSystemPrompt(t *testing.T) {
+	req := &aschema.MessagesRequest{
+		Messages: []aschema.Message{{Role: aschema.RoleUser, Content: aschema.StringContent("Hello.")}},
+	}
+	out, _ := translateFor(t, req)
+	want := []cschema.InputItem{cschema.MessageItem(aschema.RoleUser, cschema.InputText("Hello."))}
+	if !reflect.DeepEqual(out.Input, want) {
+		t.Errorf("input = %+v, want only the user message %+v", out.Input, want)
 	}
 }

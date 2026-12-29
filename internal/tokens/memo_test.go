@@ -24,15 +24,15 @@ func fresh(t testing.TB, capacity int) *O200kBase {
 func TestMemoHitsOnRepeat(t *testing.T) {
 	e := fresh(t, 1024)
 	req := &cschema.ResponsesRequest{
-		Instructions: "be brief",
 		Input: []cschema.InputItem{
+			cschema.MessageItem(cschema.RoleDeveloper, cschema.InputText("be brief")),
 			cschema.MessageItem("user", cschema.InputText("first turn")),
 			cschema.FunctionCall("c1", "Grep", `{"pattern":"x"}`),
 		},
 		Tools: []cschema.Tool{cschema.FunctionTool("Grep", "search", json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"}}}`))},
 	}
 	first := e.EstimateRequest(req)
-	// instructions, one text part, name, arguments, one tool declaration.
+	// Two message text parts, name, arguments, one tool declaration.
 	if got := e.memo.Len(); got != 5 {
 		t.Fatalf("memo holds %d entries after one request, want 5", got)
 	}
@@ -111,7 +111,9 @@ func TestToolKeyDistinguishesFieldBoundaries(t *testing.T) {
 // message / call / result with realistic mixed prose, code and JSON.
 func syntheticPrompt(target int) *cschema.ResponsesRequest {
 	req := &cschema.ResponsesRequest{
-		Instructions: strings.Repeat("You are Claude Code, Anthropic's official CLI for Claude. Answer tersely. Prefer the smallest correct change.\n", 40),
+		Input: []cschema.InputItem{
+			cschema.MessageItem(cschema.RoleDeveloper, cschema.InputText(strings.Repeat("You are Claude Code, Anthropic's official CLI for Claude. Answer tersely. Prefer the smallest correct change.\n", 40))),
+		},
 	}
 	schema := json.RawMessage(`{"type":"object","properties":{"command":{"type":"string","description":"The command to execute"},"description":{"type":"string","description":"Clear, concise description of what this command does in active voice."},"timeout":{"type":"number","description":"Optional timeout in milliseconds (max 600000)"},"run_in_background":{"type":"boolean","description":"Set to true to run this command in the background."}},"required":["command"],"additionalProperties":false}`)
 	for i := 0; i < 20; i++ {
